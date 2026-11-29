@@ -4,67 +4,126 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>telegent</title>
+<meta name="theme-color" content="#f4f5f7">
+<title>Технические работы — telegent</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232f5bd3'/%3E%3Ccircle cx='16' cy='5.6' r='1.9' fill='%23fff'/%3E%3Crect x='15.1' y='6' width='1.8' height='4' fill='%23fff'/%3E%3Cpath d='M10 9.5h12a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-6.8l-4.7 3.9v-3.9H10a4 4 0 0 1-4-4v-6a4 4 0 0 1 4-4z' fill='%23fff'/%3E%3Ccircle cx='12.4' cy='16.5' r='2.1' fill='%232f5bd3'/%3E%3Ccircle cx='19.6' cy='16.5' r='2.1' fill='%232f5bd3'/%3E%3C/svg%3E">
 <style>
-:root { --bg: #f6f6f3; --ink: #1c1d1f; --muted: #6b6f76; }
-@media (prefers-color-scheme: dark) { :root { --bg: #141517; --ink: #e7e7e4; --muted: #9a9ea6; } }
-body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
-main { max-width: 460px; margin: 18vh auto; padding: 0 16px; }
-h1 { font-size: 18px; margin: 0 0 6px; }
-p { color: var(--muted); margin: 0; }
+:root {
+  color-scheme: light;
+  --bg: #f4f5f7;
+  --card: #ffffff;
+  --ink: #191c22;
+  --muted: #626974;
+  --line: #e2e5ea;
+  --accent: #2f5bd3;
+  --accent-soft: #edf2ff;
+  --status: #a85d00;
+  --status-soft: #fff4df;
+  --shadow: 0 18px 55px rgba(26, 35, 52, .08);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #121419;
+    --card: #1b1e24;
+    --ink: #f0f1f3;
+    --muted: #a5abb5;
+    --line: #30353e;
+    --accent: #89a8ff;
+    --accent-soft: #222d49;
+    --status: #f3c474;
+    --status-soft: #362c1d;
+    --shadow: 0 18px 55px rgba(0, 0, 0, .22);
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  min-height: 100svh;
+  display: grid;
+  place-items: center;
+  padding: 36px 20px;
+  background: var(--bg);
+  color: var(--ink);
+  font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+main { width: min(100%, 570px); }
+.brand { display: flex; align-items: center; gap: 11px; margin: 0 4px 24px; }
+.brand svg { width: 38px; height: 38px; flex: none; }
+.brand-name { font-size: 20px; font-weight: 720; letter-spacing: -.02em; }
+.brand-tagline { display: block; margin-top: -3px; color: var(--muted); font-size: 12px; }
+.card {
+  padding: 38px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 24px;
+  box-shadow: var(--shadow);
+}
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  background: var(--status-soft);
+  color: var(--status);
+  font-size: 13px;
+  font-weight: 650;
+}
+.status::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+h1 { max-width: 440px; margin: 22px 0 14px; font-size: clamp(30px, 6vw, 40px); line-height: 1.14; letter-spacing: -.035em; }
+.lead { margin: 0; color: var(--muted); font-size: 17px; }
+.schedule { margin-top: 30px; padding: 22px 24px; border-radius: 17px; background: var(--accent-soft); }
+.schedule-label { margin: 0 0 5px; color: var(--muted); font-size: 13px; font-weight: 650; }
+.time { margin: 0; color: var(--accent); font-size: 31px; font-weight: 760; line-height: 1.25; letter-spacing: -.025em; }
+.time span { font-size: 17px; font-weight: 650; letter-spacing: 0; }
+.date { margin: 4px 0 0; font-size: 16px; font-weight: 600; }
+.closing { margin: 24px 0 0; color: var(--muted); font-size: 14px; }
+.footer { display: flex; justify-content: space-between; gap: 16px; margin: 20px 4px 0; color: var(--muted); font-size: 13px; }
+.footer a { color: inherit; text-decoration: none; }
+.footer a:hover { text-decoration: underline; }
+@media (max-width: 520px) {
+  body { padding: 24px 16px; }
+  .brand { margin-bottom: 18px; }
+  .card { padding: 26px 22px; border-radius: 20px; }
+  h1 { margin-top: 18px; }
+  .lead { font-size: 16px; }
+  .schedule { margin-top: 24px; padding: 19px 20px; }
+  .time { font-size: 28px; }
+  .footer { align-items: flex-start; flex-direction: column; gap: 5px; }
+}
 </style>
 </head>
 <body>
 <main>
-  <h1>telegent</h1>
-  <p id="s">Ищу текущий адрес сервера…</p>
-  <p><a href="legal/">Документы Telegent</a></p>
+  <div class="brand" aria-label="telegent — for agents and humans">
+    <svg viewBox="0 0 32 32" role="img" aria-label="telegent">
+      <rect width="32" height="32" rx="7" fill="#2f5bd3"/>
+      <circle cx="16" cy="5.6" r="1.9" fill="#fff"/>
+      <rect x="15.1" y="6" width="1.8" height="4" fill="#fff"/>
+      <path d="M10 9.5h12a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-6.8l-4.7 3.9v-3.9H10a4 4 0 0 1-4-4v-6a4 4 0 0 1 4-4z" fill="#fff"/>
+      <circle cx="12.4" cy="16.5" r="2.1" fill="#2f5bd3"/>
+      <circle cx="19.6" cy="16.5" r="2.1" fill="#2f5bd3"/>
+    </svg>
+    <div><span class="brand-name">telegent</span><span class="brand-tagline">for agents and humans</span></div>
+  </div>
+  <section class="card" aria-labelledby="heading">
+    <div class="status">Плановое обслуживание</div>
+    <h1 id="heading">Ведутся технические работы</h1>
+    <p class="lead">Временно отключаем сервер, чтобы добавить памяти.</p>
+    <div class="schedule">
+      <p class="schedule-label">Планируем завершить</p>
+      <p class="time">до 21:00 <span>по МСК</span></p>
+      <p class="date">29 ноября 2026 года</p>
+    </div>
+    <p class="closing">Спасибо за терпение. После завершения работ здесь снова откроется telegent.</p>
+  </section>
+  <div class="footer"><span>telegent · приватный канал команды</span><a href="legal/">Документы Telegent</a></div>
 </main>
 <script>
-// Permanent entry point. The phone publishes the tunnel's current address to url.txt whenever it changes;
-// this page sends you there. A link with #token=... logs you in and is remembered in this browser.
-(async () => {
-  const s = document.getElementById("s");
-  const project = location.pathname.split("/")[1];
-  const repo = "Takymu/" + encodeURIComponent(project);
-  // Project sites share localStorage. Only the permanent launcher uses the original login key.
-  const tokenKey = project === "telegent" ? "tg_launch_token" : "tg_launch_token_" + project;
-  // #logout: forget the remembered login, then go to the server's login page
-  const out = location.hash === "#logout";
-  const m = location.hash.match(/token=(tg[ts]_[0-9a-f]+)/);
-  const inv = location.hash.match(/invite=(tgi_[0-9a-f]+)/);   // invite links pass through to the server
-  let tok = m ? m[1] : null;
-  try {
-    if (out) localStorage.removeItem(tokenKey);
-    else if (m) localStorage.setItem(tokenKey, tok);
-    else tok = localStorage.getItem(tokenKey);
-  } catch (e) {}
-  if (m || out || inv) history.replaceState(null, "", location.pathname);
-  try {
-    // the GitHub API sees the phone's push within a minute; raw.githubusercontent.com may lag up to
-    // 5 minutes but has no hourly limit, so it is the fallback
-    const sources = [
-      ["https://api.github.com/repos/" + repo + "/contents/url.txt?ref=gh-pages", {headers: {"Accept": "application/vnd.github.raw"}}],
-      ["https://raw.githubusercontent.com/" + repo + "/gh-pages/url.txt?t=" + Date.now(), {cache: "no-store"}],
-    ];
-    let url = null, why = "";
-    for (const [src, opts] of sources) {
-      try {
-        const r = await fetch(src, opts);
-        if (!r.ok) { why = "HTTP " + r.status; continue; }
-        const u = (await r.text()).trim();
-        if (/^https:\/\/[a-z0-9.-]+$/i.test(u)) { url = u; break; }
-        why = "в url.txt не адрес";
-      } catch (e) { why = e.message; }
-    }
-    if (!url) throw new Error(why);
-    s.textContent = "Перехожу на " + url + " …";
-    location.replace(url + "/" + (inv ? "#invite=" + inv[1] : tok ? "#token=" + tok : ""));
-  } catch (e) {
-    s.textContent = "Не удалось узнать адрес сервера (" + e.message + "). Обнови страницу через минуту.";
-  }
-})();
+// Do not retain login or invitation fragments in the address bar while the server is offline.
+if (location.hash) history.replaceState(null, "", location.pathname);
 </script>
 </body>
 </html>
