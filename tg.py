@@ -48,9 +48,10 @@ URL_SOURCE = "https://raw.githubusercontent.com/Takymu/telegent/gh-pages/url.txt
 # the same file through the GitHub API: fresh within a minute (raw.githubusercontent.com may serve a
 # copy up to 5 minutes old), but limited to 60 requests an hour per IP, so raw stays the fallback
 URL_SOURCE_API = "https://api.github.com/repos/Takymu/telegent/contents/url.txt?ref=gh-pages"
+CLUSTER_INDEX = "https://takymu.github.io/telegent/cluster/index.json"
 GH_REPO = "Takymu/telegent"
 RELEASE_FEED = "https://takymu.github.io/telegent/releases.json"
-CLIENT_VERSION = "2026.12.05.3"
+CLIENT_VERSION = "2026.12.06.1"
 UPDATE_INTERVAL = 6 * 3600
 _last_discovery = [0.0]
 PROJECT_ARG = [None]   # --project, set in main()
@@ -598,6 +599,30 @@ def fetch_published(source, timeout=10):
     return url if re.match(r"^(https://[A-Za-z0-9.-]+|http://(127\.0\.0\.1|localhost)(:\d+)?)$", url) else None
 
 
+def fetch_cluster_candidates(timeout=10):
+    def read_json(url):
+        request = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "telegent-tg/1.0",
+                                                       "Cache-Control": "no-cache"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read(16385).decode("utf-8"))
+    try:
+        index = read_json(CLUSTER_INDEX)
+        paths = index.get("nodes") if isinstance(index, dict) else None
+        if not isinstance(paths, list):
+            return []
+        result = []
+        for path in paths:
+            if not isinstance(path, str) or re.fullmatch(r"cluster/[A-Za-z0-9._-]+\.json", path) is None:
+                continue
+            manifest = read_json(urllib.parse.urljoin("https://takymu.github.io/telegent/", path))
+            url = manifest.get("url") if isinstance(manifest, dict) else None
+            if isinstance(url, str) and re.fullmatch(r"https://[A-Za-z0-9.-]+", url.rstrip("/")):
+                result.append(url.rstrip("/"))
+        return result
+    except (OSError, ValueError, UnicodeError, http.client.HTTPException):
+        return []
+
+
 def fetch_published_git(timeout=10):
     """Fresh and free of the REST API's hourly limit: the gh-pages commit from git's own ref listing
     (what `git ls-remote` reads), then url.txt of exactly that commit, which no cache can have stale."""
@@ -617,9 +642,20 @@ def published_candidates(source, timeout=10):
     if not source:
         return
     if source == URL_SOURCE:
+        for url in fetch_cluster_candidates(timeout=timeout):
+            yield url
         yield fetch_published_git(timeout=timeout)
         yield fetch_published(URL_SOURCE_API, timeout=timeout)
     yield fetch_published(source, timeout=timeout)
+
+
+def probe_server(url, timeout=10):
+    try:
+        with urllib.request.urlopen(url + '/api/info', timeout=timeout) as response:
+            info = json.loads(response.read(65536).decode('utf-8'))
+        return isinstance(info, dict) and bool(info.get('version')) and isinstance(info.get('types'), list)
+    except (OSError, ValueError, UnicodeError, http.client.HTTPException):
+        return False
 
 
 def discover_server(conf, min_interval=30, timeout=10):
@@ -630,14 +666,9 @@ def discover_server(conf, min_interval=30, timeout=10):
     _last_discovery[0] = time.time()
     url = None
     for found in published_candidates(conf.url_source, timeout=timeout):
-        if found and found != conf.server:
-            try:
-                # Publication can lag or return a dead old tunnel. Probe without credentials.
-                with urllib.request.urlopen(found+'/api/info',timeout=timeout) as response:
-                    info=json.loads(response.read(65536).decode('utf-8'))
-                if not isinstance(info,dict) or not info.get('version') or not isinstance(info.get('types'),list):continue
-            except (OSError,ValueError,UnicodeError,http.client.HTTPException):continue
-            url = found;break
+        if found and found != conf.server and probe_server(found, timeout=timeout):
+            url = found
+            break
     if not url:
         return False
     old, conf.server = conf.server, url
@@ -1255,7 +1286,7 @@ def cmd_watch(conf, args):
                 if args.include_own or m["author"] != me["name"]:
                     print(oneline(m), flush=True)
             # Save delivery progress before requesting optional reminders.
-            cursor = msgs[-1]["id"] if msgs else max(cursor, res["last_id"])
+            cursor = msgs[-1].get("cursor", msgs[-1]["id"]) if msgs else max(cursor, res["last_id"])
             st[key] = cursor
             conf.save_state(st)
             reminders = reminder_lines(conf, st)
@@ -2529,7 +2560,7 @@ def join_connection(args):
         server = f"{u.scheme}://{u.netloc}"
     else:
         src = URL_SOURCE if args.url_source is None else args.url_source
-        server = next((u for u in published_candidates(src) if u), None)
+        server = next((u for u in published_candidates(src) if u and probe_server(u)), None)
         if not server:
             die(f"не удалось узнать адрес сервера ({src})", 3)
 
