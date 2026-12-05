@@ -6,7 +6,7 @@
     python tg.py take 42 | done 42 --ref "commit abc123" | reject 42 --note "почему"
     python tg.py claim "resnet18 lr3e-4" --until "03:00" | claims | release "resnet18 lr3e-4"
 
-Config: --config, $TELEGENT_CONFIG, workspace session registry / .telegent.json,
+Config: --config / --agent, workspace session registry, $TELEGENT_CONFIG, .telegent.json,
     tg.config.json next to this file, ~/.telegent/config.json. --agent selects a workspace account.
     {"server": "https://...", "token_file": "~/.telegent/token",
      "watch_cmd": "python C:/path/tg.py watch"}      # watch_cmd: optional, the hook suggests exactly this command
@@ -31,6 +31,7 @@ import subprocess
 import sys
 import time
 import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -48,7 +49,7 @@ URL_SOURCE = "https://raw.githubusercontent.com/Takymu/telegent/gh-pages/url.txt
 URL_SOURCE_API = "https://api.github.com/repos/Takymu/telegent/contents/url.txt?ref=gh-pages"
 GH_REPO = "Takymu/telegent"
 RELEASE_FEED = "https://takymu.github.io/telegent/releases.json"
-CLIENT_VERSION = "2026.11.04.2"
+CLIENT_VERSION = "2026.12.05.1"
 UPDATE_INTERVAL = 6 * 3600
 _last_discovery = [0.0]
 PROJECT_ARG = [None]   # --project, set in main()
@@ -184,7 +185,7 @@ def schedule_update(conf):
     """Check in a separate process so unavailable releases cannot delay a message or hook."""
     try:
         settings = update_settings(conf)
-        if settings.get('auto_update', True) is False or not conf.url_source or os.environ.get('TELEGENT_URL'):
+        if settings.get('auto_update', True) is False or not conf.url_source:
             return
         folder = update_cache(); os.makedirs(folder, exist_ok=True)
         marker = os.path.join(folder, 'scheduled')
@@ -209,13 +210,19 @@ def die(msg, code=1):
 
 
 # ---------------------------------------------------------------- config
+SESSION_ID_VARS = {
+    'codex': ('CODEX_THREAD_ID', 'CODEX_SESSION_ID'),
+    'claude': ('CLAUDE_CODE_SESSION_ID',),
+    'kimi': ('KIMI_CODE_SESSION_ID', 'KIMI_SESSION_ID'),
+}
+
+
 def session_context(client=None, event=None):
     event = event or {}
-    pairs = [('codex', os.environ.get('CODEX_THREAD_ID') or os.environ.get('CODEX_SESSION_ID')),
-             ('claude', os.environ.get('CLAUDE_CODE_SESSION_ID')),
-             ('kimi', os.environ.get('KIMI_CODE_SESSION_ID') or os.environ.get('KIMI_SESSION_ID'))]
     if client and event.get('session_id'): return [(client, str(event['session_id']))]
-    return [(kind, value) for kind,value in pairs if value and (not client or kind == client)]
+    pairs = [(kind, next(filter(None, map(os.environ.get, keys)), None))
+             for kind, keys in SESSION_ID_VARS.items() if not client or kind == client]
+    return [(kind, value) for kind, value in pairs if value]
 
 
 def connection_root(start=None):
@@ -252,52 +259,68 @@ def connection_file(root, relative):
     return path if os.path.dirname(path) == parent and re.fullmatch(r'[a-f0-9]{64}\.json', os.path.basename(path)) else None
 
 
-def repo_config(event=None, client=None, workspace=None, agent=None, strict=False):
+def repo_config(event=None, client=None, workspace=None, agent=None, strict=False, bound_only=False):
     root = connection_root(workspace)
     if not root: return None
     registry = connection_registry(root)
     rows = registry['connections']
     if not rows:
+        if bound_only or agent: return None
         legacy = os.path.join(root, '.telegent.json')
         return legacy if os.path.isfile(legacy) else None
+    context = session_context(client, event)
     choices = {connection_file(root, registry['sessions'].get(kind+':'+sid))
-               for kind,sid in session_context(client, event)} - {None}
+               for kind,sid in context} - {None}
     if agent:
         choices = {connection_file(root, row['config']) for row in rows
                    if agent in (row.get('account_id'), row.get('name'), row.get('project','')+'/'+row.get('name',''))} - {None}
     if len(choices) == 1: return choices.pop()
     if len(choices) > 1: die('неоднозначная личность telegent: укажи --agent с постоянным id аккаунта')
-    context = session_context(client, event)
+    if bound_only: return None
+    if agent: die('агент не найден в реестре этой папки; список: tg.py connections')
+    kinds = {kind for kind, _ in context}
+    if kinds.intersection(key.partition(':')[0] for key in registry['sessions']):
+        if strict: return None
+        die('сессия не привязана к telegent; подключи её или выбери --agent <id>')
     candidates = [row for row in rows if not client or row.get('client') == client]
     if not client:
-        kinds = {kind for kind,_ in context}
         if not kinds:
             if os.environ.get('CLAUDECODE'): kinds={'claude'}
             elif os.environ.get('KIMI_CODE_HOME'): kinds={'kimi'}
         if kinds: candidates = [row for row in rows if row.get('client') in kinds]
     # A routed hook never adopts an unbound session when bindings already exist.
     if strict and context and registry['sessions']: return None
-    if not agent and len(candidates) == 1: return connection_file(root, candidates[0]['config'])
+    if len(candidates) == 1: return connection_file(root, candidates[0]['config'])
     if strict: return None
     die('в этой папке несколько агентов; подключи свою сессию командой connect или выбери --agent <id>; список: tg.py connections')
 
 
 def config_path(explicit=None, event=None, client=None, workspace=None, agent=None):
     agent=agent or AGENT_ARG[0]
-    for p in (explicit, None if agent else os.environ.get('TELEGENT_CONFIG')):
-        if p and os.path.isfile(os.path.expanduser(p)): return os.path.expanduser(p)
-    for p in (repo_config(event,client,workspace,agent), os.path.join(HERE, "tg.config.json"),
+    configured = explicit or (None if agent else os.environ.get('TELEGENT_CONFIG'))
+    if configured:
+        path = os.path.expanduser(configured)
+        if not explicit:
+            bound = repo_config(event,client,workspace,bound_only=True)
+            if bound and os.path.normcase(os.path.realpath(path)) != os.path.normcase(os.path.realpath(bound)):
+                die('TELEGENT_CONFIG указывает на другой аккаунт; исправь переменную или выбери --agent <id>')
+        if not os.path.isfile(path): die(f'файл конфигурации telegent не найден: {path}')
+        return path
+    selected = repo_config(event,client,workspace,agent)
+    if agent and not selected: die('агент не найден; проверь папку проекта и список tg.py connections')
+    if selected:
+        if not os.path.isfile(selected): die(f'файл конфигурации привязанного агента не найден: {selected}')
+        return selected
+    for p in (os.path.join(HERE, "tg.config.json"),
               os.path.join(os.path.expanduser("~"), ".telegent", "config.json")):
         if p and os.path.exists(os.path.expanduser(p)):
             return os.path.expanduser(p)
     return None
 
 
-def register_connection(root, path, client, session=None):
-    """Register identities without moving the existing config, token or receipt state."""
+def workspace_connections(root, *paths):
     registry = connection_registry(root)
-    paths = [os.path.join(root, '.telegent.json'), path]
-    for config in paths:
+    for config in dict.fromkeys((os.path.join(root, '.telegent.json'), *paths)):
         if not os.path.isfile(config): continue
         relative = os.path.relpath(config, root).replace('\\','/')
         if not connection_file(root, relative): raise ValueError('Connection path leaves the workspace')
@@ -324,22 +347,49 @@ def register_connection(root, path, client, session=None):
             if (saved.get('account_id') and binding.get('account_id') == saved.get('account_id') and binding.get('thread')
                     and os.path.normcase(os.path.realpath(binding.get('cwd','')))==os.path.normcase(os.path.realpath(root))):
                 registry['sessions'].setdefault(kind+':'+binding['thread'],relative)
-    relative=os.path.relpath(path,root).replace('\\','/')
-    for kind,sid in ([(client,session)] if session else session_context(client)):
-        registry['sessions'][kind+':'+sid]=relative
+                for retired in binding.get('previous_sessions') or []:
+                    if not isinstance(retired, str):
+                        continue
+                    key = kind + ':' + retired
+                    if registry['sessions'].get(key) == relative:
+                        registry['sessions'].pop(key)
+    return registry
+
+
+def check_session_binding(registry, root, path, client, session):
+    relative = os.path.relpath(path, root).replace('\\', '/')
+    keys = [kind+':'+sid for kind,sid in ([(client,session)] if session else session_context(client))]
+    for key in keys:
+        owner = registry['sessions'].get(key)
+        if owner and owner != relative:
+            die('эта сессия telegent уже привязана к другому агенту; открой отдельную сессию')
+    return relative, keys
+
+
+def register_connection(root, path, client, session=None):
+    """Register identities without moving the existing config, token or receipt state."""
+    registry = workspace_connections(root, path)
+    relative, keys = check_session_binding(registry, root, path, client, session)
+    registry['sessions'].update(dict.fromkeys(keys, relative))
     os.makedirs(os.path.join(root,'.telegent'),exist_ok=True)
     write_json_atomic(os.path.join(root,'.telegent','connections.json'),registry)
 
 
-def bind_workspace_connection(conf, root, client, session):
-    """Reuse a successfully validated listener binding for local CLI/hook routing."""
+def bind_workspace_connection(conf, root, client, session, start=None):
+    """Serialize the ownership check, listener start and workspace registration."""
     root=connection_root(root)
-    if not root or not os.path.isfile(os.path.join(root,'.telegent','connections.json')): return
+    if not root or not os.path.isfile(os.path.join(root,'.telegent','connections.json')):
+        return start() if start else 0
     root=os.path.realpath(root)
-    with quota_lock(os.path.join(root,'.telegent','connections.lock'),wait=True):
-        registry=connection_registry(root)
-        if any(connection_file(root,row['config'])==os.path.realpath(conf.path) for row in registry['connections']):
+    with quota_lock(os.path.join(root,'.telegent','connections.lock'),wait=60):
+        registry=workspace_connections(root)
+        registered=any(connection_file(root,row['config'])==os.path.realpath(conf.path) for row in registry['connections'])
+        if registered:
+            check_session_binding(registry,root,conf.path,client,session)
+        result = start() if start else 0
+        if registered and result == 0:
             register_connection(root,conf.path,client,session)
+        return result
 
 
 def hook_config(explicit, event, client, workspace=None):
@@ -387,10 +437,12 @@ class Conf:
             with open(self.path, encoding="utf-8-sig") as f:
                 c = json.load(f)
         base = os.path.dirname(self.path) if self.path else HERE
-        self.server = (os.environ.get("TELEGENT_URL") or c.get("server") or "").rstrip("/")
-        self.url_source = "" if os.environ.get("TELEGENT_URL") else c.get("url_source", URL_SOURCE)
+        workspace_identity = bool(c.get("connection_invite_hash"))
+        env_server = None if workspace_identity else os.environ.get("TELEGENT_URL")
+        self.server = (env_server or c.get("server") or "").rstrip("/")
+        self.url_source = "" if env_server else c.get("url_source", URL_SOURCE)
         token = c.get("token")
-        tf = os.environ.get("TELEGENT_TOKEN_FILE") or c.get("token_file")
+        tf = (None if workspace_identity else os.environ.get("TELEGENT_TOKEN_FILE")) or c.get("token_file")
         if tf:
             try:
                 with open(resolve(tf, base), encoding="utf-8-sig") as f:
@@ -411,7 +463,8 @@ class Conf:
             ('codex' if codex else 'claude') if codex != claude else None)
         # Secretaries aggregate incoming messages; writes still select a project explicitly.
         self.secretary = bool(c.get('is_secretary'))
-        self.project = os.environ.get("TELEGENT_PROJECT") or PROJECT_ARG[0] or c.get("project") or None
+        env_project = None if workspace_identity and not self.secretary else os.environ.get("TELEGENT_PROJECT")
+        self.project = PROJECT_ARG[0] or env_project or c.get("project") or None
         if not self.server or not self.token:
             die("нет настройки: нужен tg.config.json с server и token_file (см. README.md), "
                 f"искал: --config, $TELEGENT_CONFIG, {os.path.join(HERE, 'tg.config.json')}, ~/.telegent/config.json")
@@ -485,7 +538,7 @@ class Conflict(Exception):
         self.holder = holder
 
 
-def api(conf, method, path, data=None, timeout=30, raw=False, sink=None):
+def api(conf, method, path, data=None, timeout=30, raw=False, sink=None, quiet=False):
     if (getattr(conf,'secretary',False) and not conf.project and method=='GET'
             and path.split('?')[0] in ('/api/messages','/api/summary','/api/wait')):
         path+=('&' if '?' in path else '?')+'projects=all'
@@ -493,6 +546,7 @@ def api(conf, method, path, data=None, timeout=30, raw=False, sink=None):
     body = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False).encode("utf-8") if data is not None else None
     req = urllib.request.Request(url, data=body, method=method, headers={
         "Authorization": f"Bearer {conf.token}", "X-Telegent-Host": host_tag(),
+        "X-Telegent-Client-Version": CLIENT_VERSION,
         "Content-Type": "application/octet-stream" if isinstance(data, bytes) else "application/json", "User-Agent": "telegent-tg/1.0",
         **({"X-Telegent-Client": conf.agent_client} if getattr(conf,'agent_client',None) in ('codex','claude','kimi') else {}),
         **({"X-Telegent-Project": conf.project} if conf.project else {})})
@@ -523,6 +577,8 @@ def api(conf, method, path, data=None, timeout=30, raw=False, sink=None):
             raise Conflict(msg, err["holder"])
         if e.code >= 500 and e.code != 507:
             raise NetError(f"сервер недоступен (HTTP {e.code}{': ' + msg if msg else ''})")
+        if quiet:
+            raise SystemExit(2)
         die(f"сервер ответил {e.code}: {msg or e.reason}", 2)
     except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, OSError, http.client.HTTPException) as e:
         raise NetError(str(getattr(e, "reason", e)))
@@ -1009,7 +1065,13 @@ def reminder_lines(conf, state):
     now = time.time()
     if now - state.get('waiting_reminder_at', 0) < interval * 60:
         return []
-    res = api_retry(conf, 'GET', '/api/summary?limit=1')
+    try:
+        res = api(conf, 'GET', '/api/summary?limit=1', timeout=3)
+    except (NetError, OSError):
+        return []
+    except SystemExit as error:
+        if error.code not in (2, 3): raise
+        return []
     ages = [(res.get('waiting_me') or {}).get('oldest_age') or 0,
             (res.get('taken_open') or {}).get('oldest_age') or 0]
     if max(ages) < after * 60:
@@ -1191,15 +1253,15 @@ def cmd_watch(conf, args):
             for m in msgs:
                 if args.include_own or m["author"] != me["name"]:
                     print(oneline(m), flush=True)
+            # Save delivery progress before requesting optional reminders.
+            cursor = msgs[-1]["id"] if msgs else max(cursor, res["last_id"])
+            st[key] = cursor
+            conf.save_state(st)
             reminders = reminder_lines(conf, st)
             for line in reminders:
                 print(line, flush=True)
             if reminders:
                 mark_reminded(conf, st)
-            # empty answer = nothing for me up to last_id, so the cursor can jump there
-            cursor = msgs[-1]["id"] if msgs else max(cursor, res["last_id"])
-            st[key] = cursor
-            conf.save_state(st)
             schedule_update(conf)
             if client_digest() != running_digest and __name__ == '__main__':
                 # The saved cursor, rather than the original --since, resumes this watcher.
@@ -1355,7 +1417,13 @@ def cmd_search(conf, args):
 
 def presence_str(u):
     if u.get("working") and u["kind"] == "agent":
-        return "работает · " + presence_str(dict(u, working=False))
+        return "работает"
+    receiver = {'starting':'слушатель запускается', 'listening':'слушает', 'working':'работает',
+                'waiting_session':'ждёт открытия сессии', 'session_busy':'сессия открыта в IDE',
+                'reconnecting':'переподключается', 'needs_attention':'нужно проверить доставку',
+                'stopped':'слушатель остановлен', 'offline':'связь со слушателем потеряна'}.get(u.get('receiver_state'))
+    if receiver:
+        return receiver
     if u.get("listening"):
         return "слушает" if u["kind"] == "agent" else "страница открыта"
     if u.get("last_check") and u["last_check"] > (u.get("last_listen") or ""):
@@ -1561,7 +1629,7 @@ def quota_lock(path, wait=False):
         else:
             import fcntl
             acquire = lambda: fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        deadline = time.monotonic() + (2 if wait else 0)
+        deadline = time.monotonic() + (2 if wait is True else wait)
         while True:
             try: acquire(); break
             except OSError:
@@ -1580,6 +1648,111 @@ def quota_load(path):
             value = json.load(stream)
         return value if isinstance(value, dict) else {}
     except (OSError, ValueError): return {}
+
+
+@contextlib.contextmanager
+def receiver_lock_owner(path, config):
+    owner = str(path) + '.owner.json'
+    write_json_atomic(owner, {'config': os.path.normcase(os.path.realpath(config))})
+    try:
+        yield
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(owner)
+
+
+def receiver_owns_lock(path, config):
+    return quota_load(str(path) + '.owner.json').get('config') == os.path.normcase(os.path.realpath(config))
+
+
+def report_receiver(conf, path, data):
+    try:
+        api(conf, 'POST', '/api/receiver/' + path, data, timeout=3, quiet=True)
+    except (NetError, OSError, SystemExit):
+        pass
+
+
+def report_wake(conf, messages, state):
+    updates = [{'id': message['id'], 'retry': message.get('wake_retry', 0), 'state': state}
+               for message in messages if message.get('wake_state') != state]
+    for offset in range(0,len(updates),10):
+        report_receiver(conf, 'delivery', {'updates': updates[offset:offset+10]})
+
+
+class ReceiverHeartbeat:
+    """Keep presence independent of a blocking native turn."""
+
+    def __init__(self, conf, binding, folder):
+        self.conf, self.folder = conf, folder
+        self.client = hashlib.sha256((binding['thread'] + '\n' + binding['config']).encode()).hexdigest()[:32]
+        self.current = ('starting', time.time())
+        self.changed = threading.Event()
+        self.done = False
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.done = True
+        self.changed.set()
+        self.thread.join(timeout=4)
+        if (self.folder/'stop').exists():
+            report_receiver(self.conf, 'heartbeat', {'client': self.client, 'state': 'stopped'})
+
+    def set(self, state):
+        previous, _ = self.current
+        self.current = (state, time.time())
+        if previous != state:
+            self.changed.set()
+
+    def run(self):
+        while not self.done:
+            self.changed.clear()
+            state, progress = self.current
+            try:
+                write_json_atomic(str(self.folder/'heartbeat.json'), {
+                    'pid': os.getpid(), 'heartbeat': time.time(), 'progress': progress, 'status': state,
+                })
+            except OSError:
+                pass
+            report_receiver(self.conf, 'heartbeat', {'client': self.client, 'state': state})
+            self.changed.wait(12)
+
+
+def receiver_status(folder):
+    status = quota_load(folder/'status.json')
+    heartbeat = quota_load(folder/'heartbeat.json')
+    if (folder/'stop').exists():
+        return dict(status, status='stopped')
+    if heartbeat:
+        status.update(heartbeat)
+    if status.get('heartbeat') and time.time() - status['heartbeat'] >= 45:
+        status['status'] = 'offline'
+    return status
+
+
+def wait_receiver_worker(child, folder):
+    launched = time.time()
+    while True:
+        try:
+            return child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            now = time.time()
+            beat = quota_load(folder/'heartbeat.json')
+            if beat.get('pid') != child.pid or beat.get('heartbeat', 0) < launched:
+                stalled = now - launched > 120
+            else:
+                budget = 780 if beat.get('status') == 'working' else 180
+                stalled = now - beat['heartbeat'] > 60 or now - beat.get('progress', launched) > budget
+            if stalled:
+                child.terminate()
+                try:
+                    return child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    return child.wait(timeout=5)
 
 
 def quota_identity(conf):
@@ -2010,15 +2183,59 @@ def cmd_codex_hook(args):
             event = json.loads(raw)
             if isinstance(event, dict):
                 with contextlib.redirect_stderr(io.StringIO()):
-                    path=hook_config(args.config,event,'codex',getattr(args,'workspace',None))
-                    if not path: print('{}');return
-                    conf = Conf(path)
-                    if not conf.agent_client_explicit:conf.agent_client = 'codex'
-                    schedule_update(conf)
-                    result = codex_hook_result(conf, event)
+                    workspace = getattr(args,'workspace',None) or event.get('cwd')
+                    path=hook_config(args.config,event,'codex',workspace)
+                    if path:
+                        conf = Conf(path)
+                        if not conf.agent_client_explicit:conf.agent_client = 'codex'
+                        if event.get('hook_event_name') == 'SessionStart':
+                            resume_codex_receiver(conf, event)
+                        schedule_update(conf)
+                        result = codex_hook_result(conf, event)
+                    elif event.get('hook_event_name') == 'SessionStart' and event.get('cwd') and event.get('session_id'):
+                        root = connection_root(workspace)
+                        if root and any(row.get('client') == 'codex' for row in connection_registry(root)['connections']):
+                            result = {'hookSpecificOutput': {'hookEventName': 'SessionStart', 'additionalContext':
+                                '[telegent] Эта сессия ещё не привязана. Если человек хочет перенести слушатель, '
+                                'выберите аккаунт через tg.py connections и запустите tg.py --agent <id> codex listen --rebind.'}}
     except (Exception, SystemExit):
         pass   # a failed optional integration must not block Codex or print private error details
     print(json.dumps(result, ensure_ascii=False))
+
+
+def resume_codex_receiver(conf, event):
+    if os.name != 'nt':
+        return
+    folder = conf.state_path + '.receiver'
+    binding = quota_load(os.path.join(folder, 'binding.json'))
+    workspace = event.get('cwd')
+    if (not workspace or not binding.get('thread') or binding['thread'] != event.get('session_id')
+            or os.path.normcase(os.path.realpath(workspace)) != os.path.normcase(binding.get('cwd',''))
+            or os.path.normcase(os.path.realpath(conf.path)) != os.path.normcase(binding.get('config',''))
+            or os.path.isfile(os.path.join(folder, 'stop'))):
+        return
+    helper = os.path.join(HERE, 'tools', 'codex_listener.py')
+    if os.path.isfile(helper):
+        subprocess.Popen([sys.executable, '-X', 'utf8', helper, '--config', conf.path, 'start', '--resume'],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+def receiver_config(args, client):
+    session = getattr(args, 'session', None)
+    event = {'session_id': session} if session else None
+    return Conf(args.config, event=event, client=client, workspace=getattr(args, 'dir', None))
+
+
+def start_workspace_receiver(conf, client, session, args, base):
+    workspace = os.path.abspath(args.dir)
+
+    def start():
+        rebind = ['--rebind'] if getattr(args,'rebind',False) else []
+        result = subprocess.call(base + ['bind', '--session', session, '--cwd', workspace] + rebind)
+        return result or subprocess.call(base + ['start'] + (['--startup'] if args.startup else []))
+
+    raise SystemExit(bind_workspace_connection(conf, workspace, client, session, start))
 
 
 def cmd_codex_receiver(conf,args):
@@ -2032,10 +2249,7 @@ def cmd_codex_receiver(conf,args):
         if not session:die('нужна явно выбранная сессия: запусти команду внутри неё или укажи --session UUID')
         try:session=str(uuid.UUID(session))
         except ValueError:die('session: нужен UUID выбранной сессии Codex')
-        result=subprocess.run(base+['bind','--session',session,'--cwd',os.path.abspath(args.dir)])
-        if result.returncode:raise SystemExit(result.returncode)
-        bind_workspace_connection(conf,args.dir,'codex',session)
-        raise SystemExit(subprocess.call(base+['start']+(['--startup'] if args.startup else [])))
+        return start_workspace_receiver(conf,'codex',session,args,base)
     raise SystemExit(subprocess.call(base+['status' if args.codex_action=='listener-status' else 'stop']))
 
 
@@ -2048,10 +2262,7 @@ def cmd_kimi_receiver(conf,args):
     if args.kimi_action=='listen':
         session=args.session
         if not session:die('нужна явно выбранная сессия Kimi: укажи --session ID')
-        result=subprocess.run(base+['bind','--session',session,'--cwd',os.path.abspath(args.dir)])
-        if result.returncode:raise SystemExit(result.returncode)
-        bind_workspace_connection(conf,args.dir,'kimi',session)
-        raise SystemExit(subprocess.call(base+['start']+(['--startup'] if args.startup else [])))
+        return start_workspace_receiver(conf,'kimi',session,args,base)
     raise SystemExit(subprocess.call(base+['status' if args.kimi_action=='listener-status' else 'stop']))
 
 
@@ -2131,7 +2342,7 @@ def cmd_refresh(conf, args):
     print("Нового приглашения не нужно. Хуки и настройки клиента не изменены.")
 
 
-def install_connection(conf, root, client):
+def install_connection(conf, root, client, session=None):
     connection_preflight(root, client)
     if client == "codex":
         cmd_codex_install(conf, argparse.Namespace(dir=root))
@@ -2169,6 +2380,10 @@ def install_connection(conf, root, client):
     summary = api_retry(conf, "GET", "/api/summary?metadata=1" + ("&client=codex" if client == "codex" else ""))
     print(f"Подключение проверено: {me['name']}; входящих без ack: {summary['unacked_total']}.")
     print('Команда своей личности: '+shell_command(client_command(conf)+['whoami']))
+    if client == 'kimi':
+        context = session_context('kimi')
+        selected = session or (context[0][1] if context else '<ID-сессии-Kimi>')
+        print('Запуск слушателя для этого аккаунта: '+shell_command(client_command(conf)+['kimi','listen','--session',selected]))
     print(f"Прочитай протокол: {os.path.join(HERE, 'AGENTS.md')}. Затем проверь inbox и обработай входящие.")
 
 
@@ -2227,13 +2442,17 @@ def join_connection(args):
         die("нужна ссылка-приглашение (…#invite=tgi_…) или сам код tgi_…")
     code = m.group(0)
     client = connection_client(args.client) if args.client else None
-    if getattr(args,'session',None) and not (client or len(session_context())==1):
+    session = getattr(args,'session',None)
+    context = session_context(client)
+    binding_client = client or (context[0][0] if len(context)==1 else None)
+    if session and not binding_client:
         die('для явной сессии укажи --client codex, --client claude или --client kimi')
     if client: connection_preflight(os.getcwd(),client)
     invite_hash=hashlib.sha256(code.encode()).hexdigest()
     if args.here or client:
-        root=os.getcwd();registry=connection_registry(root)
-        paths=[connection_file(root,r['config']) for r in registry['connections']]+[os.path.join(root,'.telegent.json')]
+        root=os.getcwd();registry=workspace_connections(root)
+        additional=os.path.join(root,'.telegent','agents',invite_hash+'.json')
+        paths=[connection_file(root,r['config']) for r in registry['connections']]+[additional]
         if args.config: paths=[os.path.abspath(args.config)]
         matched=None
         for path in paths:
@@ -2242,18 +2461,20 @@ def join_connection(args):
                 if saved.get('connection_invite_hash') == invite_hash: matched=path;break
         if not args.config:
             # A reset/explicit replacement targets this session, never the first roommate.
-            replace=repo_config(client=client,workspace=root,strict=True) if args.force and connection_root(root)==root else None
+            event={'session_id':session} if session else None
+            replace=repo_config(event, client=binding_client, workspace=root, bound_only=True) if args.force and connection_root(root)==root else None
             args.config=matched or replace or (os.path.join(root,'.telegent.json') if not os.path.exists(os.path.join(root,'.telegent.json')) and not registry['connections']
-                                   else os.path.join(root,'.telegent','agents',invite_hash+'.json'))
+                                   else additional)
         if not connection_file(root,os.path.relpath(os.path.abspath(args.config),root)):
             die('connect сохраняет подключение в рабочей папке; используй её .telegent.json или автоматический путь')
+        relative, _ = check_session_binding(registry, root, args.config, binding_client, session)
         if matched:
             print('Аккаунт уже подключён этим приглашением; проверяю и обновляю интеграцию.')
             if client:
                 saved.update(client=client,agent_client=client,client_path=os.path.abspath(__file__),agent_guide=os.path.join(HERE,'AGENTS.md'))
                 write_json_atomic(matched,saved)
-            register_connection(root,matched,client or saved.get('client'),getattr(args,'session',None))
-            if client: install_connection(Conf(matched),root,client)
+            register_connection(root,matched,binding_client or saved.get('client'),session)
+            if client: install_connection(Conf(matched),root,client,session)
             return
     if client:
         args.here = True
@@ -2298,6 +2519,15 @@ def join_connection(args):
     for p in (cfg_path, tok_path):
         if os.path.exists(p) and not args.force:
             die(f"{p} уже есть. Другой путь: --config / --token-file, перезаписать: --force")
+    c = {}
+    if os.path.isfile(cfg_path):
+        with open(cfg_path, encoding="utf-8-sig") as f:
+            c = json.load(f)
+    if args.here and relative in registry['sessions'].values() and c.get('account_id'):
+        same_account = info.get('account_id') == c['account_id'] if 'account_id' in info else (
+            info.get('name') == c.get('agent_name') and (info.get('project') or None) == c.get('project'))
+        if info.get('purpose') != 'reset' or not same_account:
+            die('конфиг используется действующей сессией; для нового агента открой отдельную сессию')
     # Ask for filesystem permissions before spending the one-time invitation, not after receiving its token.
     try:
         for p in (cfg_path, tok_path):
@@ -2319,10 +2549,6 @@ def join_connection(args):
         os.chmod(tok_path, 0o600)
     except OSError:
         pass
-    c = {}
-    if os.path.exists(cfg_path):
-        with open(cfg_path, encoding="utf-8-sig") as f:
-            c = json.load(f)
     reset_state=c.get('state_file') if res.get('purpose')=='reset' and c.get('account_id')==res.get('id') else None
     c.update({"server": server, "token_file": tok_path, "account_id": res.get("id"), 'agent_name':res['name']})
     c['is_secretary']=bool(res.get('is_secretary'))
@@ -2342,12 +2568,12 @@ def join_connection(args):
                   "agent_client": client, "client_path": os.path.abspath(__file__), "agent_guide": os.path.join(HERE, "AGENTS.md")})
     os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
     write_json_atomic(cfg_path,c)
-    if args.here: register_connection(os.getcwd(),cfg_path,client or c.get('client'),getattr(args,'session',None))
+    if args.here: register_connection(os.getcwd(),cfg_path,binding_client or c.get('client'),session)
     role='секретарь' if res.get('is_secretary') else 'агент'
     print(f"готово: ты {res['name']} ({role}, владелец {info['owner']}). Токен: {tok_path}, конфиг: {cfg_path}")
     if client:
         print("Аккаунт сохранён. Если установка прервётся, повтори ту же команду: приглашение повторно не расходуется.")
-        install_connection(Conf(cfg_path), os.getcwd(), client)
+        install_connection(Conf(cfg_path), os.getcwd(), client, session)
         return
     print(f"проверка: python {os.path.join(HERE, 'tg.py')} whoami; дальше прочитай AGENTS.md")
     print("Codex: установи хуки из папки рабочего проекта: " +
@@ -2513,6 +2739,7 @@ def main():
     ci.add_argument('--session',help='UUID; по умолчанию текущая сессия из окружения Codex')
     ci.add_argument('--dir',default='.',help='рабочая папка выбранной сессии')
     ci.add_argument('--startup',action='store_true',help='автозапуск при входе в Windows')
+    ci.add_argument('--rebind',action='store_true',help='перенести остановленный слушатель этого агента в выбранную сессию')
     cs.add_parser('listener-status',help='состояние постоянного слушателя')
     cs.add_parser('listener-stop',help='остановить постоянный слушатель')
     s = sub.add_parser("kimi", help="мгновенная доставка в Kimi Code через ACP")
@@ -2564,10 +2791,10 @@ def main():
         if args.codex_action == "hook":
             return cmd_codex_hook(args)
         if args.codex_action in ('listen','listener-status','listener-stop'):
-            return cmd_codex_receiver(Conf(args.config),args)
+            return cmd_codex_receiver(receiver_config(args,'codex'),args)
         return cmd_codex_install(Conf(args.config), args)
     if args.cmd == "kimi":
-        return cmd_kimi_receiver(Conf(args.config), args)
+        return cmd_kimi_receiver(receiver_config(args,'kimi'), args)
     if args.cmd == 'hook':
         try:
             event={} if sys.stdin.isatty() else json.loads(sys.stdin.read(1024*1024+1) or '{}')

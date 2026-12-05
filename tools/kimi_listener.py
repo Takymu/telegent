@@ -8,6 +8,7 @@ from pathlib import Path
 import queue
 import random
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -28,13 +29,17 @@ class PermissionRequired(AcpError):
     pass
 
 
+def session_busy(error):
+    payload = getattr(error, 'payload', None)
+    data = payload.get('data') if isinstance(payload, dict) else None
+    details = data.get('details') if isinstance(data, dict) else None
+    return isinstance(details, str) and 'in use by another Kimi Code for VS Code instance' in details
+
+
 def acp_error_text(error):
     payload = getattr(error, 'payload', None)
     if not isinstance(payload, dict): payload = {}
-    data = payload.get('data')
-    details = data.get('details', '') if isinstance(data, dict) else ''
-    if not isinstance(details, str): details = ''
-    if 'in use by another Kimi Code for VS Code instance' in details:
+    if session_busy(error):
         return ('Сессия уже занята Kimi Code для VS Code. Останови её там или выбери отдельную '
                 'CLI-сессию; активную VS Code-сессию нельзя привязать к ACP-listener.')
     code = payload.get('code')
@@ -89,6 +94,11 @@ def bind(conf, config, session, cwd):
     old = load_json(runtime(conf) / 'binding.json')
     if old and old != binding:
         raise RuntimeError('A different explicit binding already exists; left unchanged')
+    key = supervisor_key(binding)
+    if not unlocked(key):
+        if old == binding and tg.receiver_owns_lock(runtime_lock(key), config):
+            return old
+        raise RuntimeError('Сессия Kimi уже занята слушателем; выбери отдельную сессию')
     client = Acp(binding)
     try:
         client.start()
@@ -127,12 +137,18 @@ class Acp:
         self.permission_required = False
         self.quota_signals = queue.Queue()
         self.response_seen = False
+        self.on_turn_start = None
 
     def start(self):
         options = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {'start_new_session': True}
+        cli = self.binding['kimi_cli']
+        executable = shutil.which(cli) or cli
+        env = dict(os.environ, TELEGENT_CONFIG=self.binding['config'])
+        for names in tg.SESSION_ID_VARS.values():
+            for name in names:
+                env.pop(name, None)
         self.proc = subprocess.Popen(
-            [self.binding['kimi_cli'], 'acp'],
-            env=dict(os.environ, TELEGENT_CONFIG=self.binding['config']),
+            [executable, 'acp'], env=env,
             cwd=self.binding['cwd'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace', bufsize=1, **options)
         self.reader = threading.Thread(target=self._read_stdout, args=(self.proc.stdout,), daemon=True)
@@ -215,8 +231,12 @@ class Acp:
     def handle_request(self, message):
         if message.get('method') == 'session/update':
             params = message.get('params') or {}
-            if params.get('sessionId') == self.binding['thread'] and (params.get('update') or {}).get('sessionUpdate') == 'agent_message_chunk':
-                self.response_seen = True
+            if params.get('sessionId') == self.binding['thread']:
+                if self.on_turn_start:
+                    started, self.on_turn_start = self.on_turn_start, None
+                    started()
+                if (params.get('update') or {}).get('sessionUpdate') == 'agent_message_chunk':
+                    self.response_seen = True
         if 'id' not in message:
             return
         response = {'jsonrpc': '2.0', 'id': message['id']}
@@ -280,25 +300,114 @@ def record_quota(conf, client):
     return limited
 
 
-def agent_step(conf, binding, folder, acp_factory=Acp):
+class NativeActivity:
+    """Report native turn boundaries without retaining message or tool content."""
+
+    def __init__(self, conf, binding, path=None):
+        self.conf = conf
+        self.binding = binding
+        self.path = Path(path) if path else None
+        self.client = hashlib.sha256(('native\n' + binding['thread']).encode()).hexdigest()[:32]
+        self.offset = 0
+        self.working = False
+        self.reported = None
+        self.reported_at = 0
+        self.tool_steps = set()
+
+    def discover(self):
+        if self.path:
+            return self.path
+        sessions = Path.home() / '.kimi-code' / 'sessions'
+        try:
+            for workspace in sessions.iterdir():
+                candidate = workspace / ('session_' + self.binding['thread']) / 'agents/main/wire.jsonl'
+                if candidate.is_file():
+                    self.path = candidate
+                    break
+        except OSError:
+            pass
+        return self.path
+
+    def consume(self, record):
+        if record.get('type') in ('context.clear', 'context.undo'):
+            self.working = False
+            self.tool_steps.clear()
+            return
+        if record.get('type') != 'context.append_loop_event':
+            return
+        event = record.get('event') or {}
+        kind = event.get('type')
+        if kind == 'step.begin':
+            self.working = True
+        elif kind == 'tool.call':
+            self.tool_steps.add(event.get('step'))
+        elif kind == 'step.end':
+            self.working = event.get('step') in self.tool_steps
+
+    def poll(self):
+        path = self.discover()
+        if not path:
+            return None
+        try:
+            with path.open(encoding='utf-8') as stream:
+                stream.seek(self.offset)
+                while True:
+                    position = stream.tell()
+                    line = stream.readline()
+                    if not line.endswith('\n'):
+                        stream.seek(position)
+                        break
+                    try:
+                        self.consume(json.loads(line))
+                    except ValueError:
+                        pass
+                self.offset = stream.tell()
+        except OSError:
+            return None
+        now = time.time()
+        if self.reported != self.working or now - self.reported_at >= 60:
+            try:
+                tg.api(self.conf, 'POST', '/api/activity', {
+                    'state': 'working' if self.working else 'idle', 'client': self.client,
+                }, timeout=2)
+            except (tg.NetError, SystemExit, OSError, ValueError, TypeError):
+                return self.working
+            self.reported = self.working
+            self.reported_at = now
+        return self.working
+
+    def close(self):
+        try:
+            tg.api(self.conf, 'POST', '/api/activity', {'state': 'idle', 'client': self.client}, timeout=2)
+        except (tg.NetError, SystemExit, OSError, ValueError, TypeError):
+            pass
+
+
+def agent_step(conf, binding, folder, acp_factory=Acp, health=None, native=None):
     me = validate(conf, binding)
+    if native:native.poll()
+    if health:health.set('listening')
     tg.quota_flush(conf)
     messages = tg.api_retry(
         conf, 'GET', '/api/messages?for_me=1&unacked=1&conversation=all&limit=1000')['messages']
     candidates = []
-    attention = False
+    attention, started = [], []
     for message in messages:
-        if message.get('read') or message.get('deleted') or message['author_id'] == me['id'] or message['type'] in ('status', 'approval'):
+        if message.get('deleted') or message['author_id'] == me['id'] or message['type'] in ('status', 'approval'):
             continue
         path = folder / ('message-' + str(message['id']) + '.json')
         record = load_json(path)
         if record and record.get('thread') != binding['thread']:
             raise RuntimeError('Foreign dispatch record')
+        requested = message.get('wake_state') == 'retry' and message.get('wake_retry',0) > record.get('retry',0)
         if record.get('observed_at'):
+            started.append(message)
+            continue
+        if message.get('read') and message.get('wake_state')!='retry':
             continue
         receipt = load_json(folder / record['dispatch']) if record.get('dispatch') else {}
-        if receipt.get('status') in ('submitting', 'accepted'):
-            attention = True
+        if not requested and receipt.get('status') in ('submitting', 'accepted'):
+            attention.append(message)
             continue
         attempt = max(1, record.get('attempt', 0) + 1)
         candidates.append((message, path, record, attempt))
@@ -307,21 +416,28 @@ def agent_step(conf, binding, folder, acp_factory=Acp):
     state = conf.load_state()
     reminders = tg.reminder_lines(conf, state)
     held = False
+    busy = False
     if candidates:
         selected = candidates[0][0].get('conversation_id')
         candidates = [row for row in candidates if row[0].get('conversation_id') == selected]
         identity = 'messages:' + json.dumps([(m['id'], attempt) for m, _, _, attempt in candidates])
         dispatch = 'dispatch-' + str(uuid.uuid5(uuid.NAMESPACE_URL, binding['thread'] + ':' + identity)) + '.json'
         for message, path, record, attempt in candidates:
-            record.update(thread=binding['thread'], message_id=message['id'], dispatch=dispatch, attempt=attempt)
+            record.update(thread=binding['thread'], message_id=message['id'], dispatch=dispatch,
+                          attempt=attempt, retry=message.get('wake_retry',0))
             write_receipt(path, record)
         write_receipt(folder / dispatch, {'status': 'connecting', 'thread': binding['thread'], 'attempt': attempt})
         client = None
+        batch = [m for m, _, _, _ in candidates]
+        tg.report_wake(conf, batch, 'waking')
         try:
             client = acp_factory(binding)
+            if health:health.set('starting')
             client.start()
             write_receipt(folder / dispatch, {'status': 'submitting', 'thread': binding['thread'], 'attempt': attempt})
-            client.prompt(notice([m for m, _, _, _ in candidates], binding, binding['config'],
+            client.on_turn_start = lambda: tg.report_wake(conf, batch, 'started')
+            if health:health.set('working')
+            client.prompt(notice(batch, binding, binding['config'],
                                  extra=reminders if selected is None else []))
             client.close()  # Drain native stderr before treating an empty end_turn as delivery.
             if record_quota(conf, client): raise AcpError('Kimi usage allowance exhausted')
@@ -331,10 +447,14 @@ def agent_step(conf, binding, folder, acp_factory=Acp):
                 record = load_json(path)
                 record.update(observed_at=time.time())
                 write_receipt(path, record)
+            tg.report_wake(conf, batch, 'started')
             if reminders:
                 tg.mark_reminded(conf, state)
-        except (AcpError, OSError, subprocess.TimeoutExpired):
+        except (AcpError, OSError, subprocess.TimeoutExpired) as error:
             held = True
+            busy = session_busy(error)
+            if load_json(folder / dispatch).get('status') == 'submitting':
+                attention.extend(batch)
         finally:
             if client is not None:
                 client.close()
@@ -344,23 +464,30 @@ def agent_step(conf, binding, folder, acp_factory=Acp):
         client = None
         try:
             client = acp_factory(binding)
+            if health:health.set('starting')
             client.start()
             try:
+                if health:health.set('working')
                 client.prompt('\n'.join(reminders))
             finally:
                 client.close()
             if record_quota(conf, client): raise AcpError('Kimi usage allowance exhausted')
             if getattr(client, 'response_seen', False): tg.quota_record(conf, {'provider':'kimi', 'state':'ok'})
             tg.mark_reminded(conf, state)
-        except (AcpError, OSError, subprocess.TimeoutExpired):
+        except (AcpError, OSError, subprocess.TimeoutExpired) as error:
             held = True
+            busy = session_busy(error)
         finally:
             if client is not None:
                 client.close()
                 record_quota(conf, client)
             tg.quota_flush(conf)
+    tg.report_wake(conf,started,'started')
+    tg.report_wake(conf,attention,'attention')
+    status = 'session_busy' if busy else 'needs_attention' if attention or held else 'listening'
+    if health:health.set(status)
     write_receipt(folder / 'status.json', {
-        'status': 'needs_attention' if attention or held else 'listening',
+        'status': status,
         'pid': os.getpid(), 'heartbeat': time.time(), 'thread': binding['thread'],
         'auto_approve': True,
     })
@@ -372,21 +499,41 @@ def service(conf):
     binding = load_json(folder / 'binding.json')
     if not binding.get('thread'):
         raise RuntimeError('Bind the intended session first')
+    native = NativeActivity(conf, binding)
+    try:
+        with tg.ReceiverHeartbeat(conf,binding,folder) as health:
+            service_loop(conf,folder,binding,health,native)
+    finally:
+        native.close()
+
+
+def service_loop(conf,folder,binding,health,native):
     sources = [Path(tg.__file__), Path(__file__)]
     stamp = lambda: tuple((path.stat().st_mtime_ns, path.stat().st_size) for path in sources)
     initial = stamp()
     delay = 1
+    ready = False
     while not (folder / 'stop').exists():
         try:
             tg.schedule_update(conf)
-            agent_step(conf, binding, folder)
+            if not ready:
+                validate(conf,binding)
+                client = Acp(binding)
+                try:
+                    client.start()
+                finally:
+                    client.close()
+                ready = True
+            agent_step(conf, binding, folder, health=health, native=native)
             if stamp() != initial:
                 return
             delay = 1
         except (Exception, SystemExit) as error:
+            offline=isinstance(error,(OSError,tg.NetError)) or isinstance(error,SystemExit) and error.code==3
+            health.set('session_busy' if session_busy(error) else 'reconnecting' if offline else 'needs_attention')
             try:
                 write_receipt(folder / 'status.json', {
-                    'status': 'offline' if isinstance(error, (OSError, tg.NetError)) or isinstance(error, SystemExit) and error.code == 3 else 'needs_attention',
+                    'status': 'session_busy' if session_busy(error) else 'offline' if offline else 'needs_attention',
                     'pid': os.getpid(), 'heartbeat': time.time(), 'error': type(error).__name__,
                     'thread': binding['thread'],
                 })
@@ -448,8 +595,9 @@ def supervise(conf, config):
     folder = runtime(conf)
     binding = load_json(folder / 'binding.json')
     delay = 1
+    key = supervisor_key(binding)
     try:
-        with session_lock(supervisor_key(binding)):
+        with session_lock(key), tg.receiver_lock_owner(runtime_lock(key), config):
             supervise_worker(folder, binding, config, delay)
     except OSError:
         return
@@ -466,7 +614,7 @@ def supervise_worker(folder, binding, config, delay):
                 })
             except OSError:
                 pass
-            child.wait()
+            tg.wait_receiver_worker(child,folder)
         except OSError:
             pass
         if (folder / 'stop').exists():
@@ -523,10 +671,12 @@ def main():
             binding = bind(conf, args.config, args.session, args.cwd)
         except AcpError as error:
             parser.exit(1, acp_error_text(error) + '\n')
+        except (RuntimeError, OSError) as error:
+            parser.exit(1, str(error) + '\n')
         print(json.dumps(binding, ensure_ascii=False))
         return
     if args.action == 'status':
-        print(json.dumps(load_json(folder / 'status.json'), ensure_ascii=False))
+        print(json.dumps(tg.receiver_status(folder), ensure_ascii=False))
         return
     if args.action == 'stop':
         (folder / 'stop').touch()
@@ -538,24 +688,28 @@ def main():
     if not binding:
         raise RuntimeError('Bind the intended session first')
     if args.action == 'start':
-        if args.startup:
-            startup(conf, args.config, True)
+        key = supervisor_key(binding)
+        running = not unlocked(key)
+        if running and not tg.receiver_owns_lock(runtime_lock(key), args.config):
+            parser.exit(1, 'Сессия Kimi уже занята слушателем; выбери отдельную сессию\n')
         if (folder / 'stop').exists():
             deadline = time.time() + 35
-            key = supervisor_key(binding)
             while not unlocked(key) and time.time() < deadline:
                 time.sleep(.2)
             if not unlocked(key):
                 raise RuntimeError('Previous receiver is still stopping; its stop request was preserved')
             (folder / 'stop').unlink(missing_ok=True)
-        key = supervisor_key(binding)
-        if not unlocked(key):
+            running = False
+        if args.startup:
+            startup(conf, args.config, True)
+        if running:
+            print('Слушатель Kimi для этого аккаунта уже запущен.')
             return
         options = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {'start_new_session': True}
         with (folder / 'stdout.log').open('ab') as stdout, (folder / 'stderr.log').open('ab') as stderr:
             child = subprocess.Popen(command(args.config), cwd=binding['cwd'], stdin=subprocess.DEVNULL,
                                      stdout=stdout, stderr=stderr, **options)
-        print('Kimi receiver started:', child.pid)
+        print(f'Процесс слушателя Kimi запущен (PID {child.pid}). Готовность показывает kimi listener-status.')
         return
     if args.action == 'supervise':
         supervise(conf, args.config)

@@ -298,9 +298,13 @@ def step(conf, config, session, transcript, folder, deliver=ipc.deliver):
     tg.api_retry(conf, 'GET', '/api/wait?after='+str(me['last_id'])+'&for_me=1&full=0&timeout=4', timeout=10)
 
 
+def session_lock_path(session):
+    return Path.home()/'.telegent'/('codex-session-'+session+'.lock')
+
+
 @contextlib.contextmanager
 def session_lock(session):
-    lock = Path.home()/'.telegent'/('codex-session-'+session+'.lock')
+    lock = session_lock_path(session)
     lock.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with lock.open('a+b') as handle:
         if not handle.tell():

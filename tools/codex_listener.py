@@ -31,7 +31,7 @@ def validate(conf,binding):
     return me
 
 
-def bind(conf,config,session,cwd,development=False):
+def bind(conf,config,session,cwd,development=False,rebind=False):
     session=str(uuid.UUID(session));cwd=Path(cwd).resolve()
     journal=bridge.session_transcript(session)
     with journal.open(encoding='utf-8') as stream:meta=json.loads(stream.readline())
@@ -43,9 +43,23 @@ def bind(conf,config,session,cwd,development=False):
              'account_id':me['id'],'project_id':(me.get('project') or {}).get('id'),
              'development':bool(development)}
     validate(conf,binding);ipc.check_owner(binding)
-    old=ipc.load_json(runtime(conf)/'binding.json')
-    if old and old!=binding:raise RuntimeError('A different explicit binding already exists; left unchanged')
-    ipc.write_receipt(runtime(conf)/'binding.json',binding)
+    folder=runtime(conf)
+    old=ipc.load_json(folder/'binding.json')
+    if old:
+        same_account=all(old.get(key)==binding[key] for key in binding if key!='thread')
+        if not same_account or old['thread']!=session and not rebind:
+            raise RuntimeError('A different explicit binding already exists; left unchanged')
+        if old['thread']!=session:
+            if not unlocked(supervisor_key(old)) or not unlocked(old['thread']):
+                raise RuntimeError('Сначала останови слушатель прежней сессии через codex listener-stop')
+            binding['previous_sessions']=list(dict.fromkeys(old.get('previous_sessions',[])+[old['thread']]))
+        else:
+            binding=old
+    key=supervisor_key(binding)
+    if not unlocked(key):
+        if old==binding and tg.receiver_owns_lock(bridge.session_lock_path(key),config):return old
+        raise RuntimeError('Сессия Codex уже занята слушателем; выбери отдельную сессию')
+    ipc.write_receipt(folder/'binding.json',binding)
     return binding
 
 
@@ -101,24 +115,33 @@ def probe(conf,nonce=None):
     print('MODEL_RECEIPT_PROBE',nonce)
 
 
-def agent_step(conf,binding,folder,transcript,deliver=ipc.deliver):
+def agent_step(conf,binding,folder,transcript,deliver=ipc.deliver,health=None):
     me=validate(conf,binding);transcript.poll()
+    if health:health.set('working' if transcript.turn and transcript.busy else 'listening')
     tg.quota_bind(conf, 'codex', {'session_id':binding['thread'], 'cwd':binding['cwd'],
                                 'transcript_path':str(transcript.path)})
-    candidates=[];attention=False
+    candidates=[];attention=[];started=[]
     # Unread/unacked is authoritative, rather than a volatile last-id cursor.
     messages=tg.api_retry(conf,'GET','/api/messages?for_me=1&unacked=1&conversation=all&limit=1000')['messages']
     for message in messages:
-        if message.get('read') or message.get('deleted') or message['author_id']==me['id'] or message['type'] in ('status','approval'):continue
+        if message.get('deleted') or message['author_id']==me['id'] or message['type'] in ('status','approval'):continue
         path=folder/('message-'+str(message['id'])+'.json');record=ipc.load_json(path)
-        if record and record.get('thread')!=binding['thread']:raise RuntimeError('Foreign dispatch record')
+        previous=bool(record and record.get('thread')!=binding['thread'])
+        if previous and record.get('thread') not in binding.get('previous_sessions',[]):raise RuntimeError('Foreign dispatch record')
         receipt=ipc.load_json(folder/record['dispatch']) if record.get('dispatch') else {}
-        if receipt.get('status')=='submitting':attention=True;continue
-        if receipt.get('status')=='accepted' and receipt.get('turn_id') not in transcript.closed:continue
-        if record.get('observed_at'):continue
+        requested=message.get('wake_state')=='retry' and message.get('wake_retry',0)>record.get('retry',0)
+        if record.get('observed_at'):
+            started.append(message)
+            continue
+        if message.get('read') and message.get('wake_state')!='retry':continue
+        if not requested:
+            if receipt.get('status')=='submitting' or previous and receipt.get('status')=='accepted':
+                attention.append(message);continue
+            if receipt.get('status')=='accepted' and receipt.get('turn_id') not in transcript.closed:
+                started.append(message);continue
         attempt=max(1,record.get('attempt',1))
-        if receipt.get('status')=='accepted':attempt+=1
-        if attempt>3:attention=True;continue
+        if requested or receipt.get('status')=='accepted':attempt+=1
+        if not requested and receipt.get('status')=='accepted' and attempt>3:attention.append(message);continue
         candidates.append((message,path,record,attempt))
         if len(candidates)==10:break
     held=False
@@ -126,21 +149,32 @@ def agent_step(conf,binding,folder,transcript,deliver=ipc.deliver):
         # Public and private conversations must never share an injected model turn.
         scope=ipc.load_json(folder/'turn-scope.json')
         selected=candidates[0][0].get('conversation_id')
-        if scope.get('turn') and scope['turn'] not in transcript.closed:selected=scope.get('conversation_id')
+        scope_thread=scope.get('thread') or (binding['thread'] if not binding.get('previous_sessions') else None)
+        if scope_thread==binding['thread'] and scope.get('turn') and scope['turn'] not in transcript.closed:selected=scope.get('conversation_id')
         candidates=[row for row in candidates if row[0].get('conversation_id')==selected]
         if candidates:
             identity='messages:'+json.dumps([(m['id'],attempt) for m,_,_,attempt in candidates])
             key=str(uuid.uuid5(uuid.UUID(binding['thread']),identity));dispatch='dispatch-'+key+'.json'
             for message,path,record,attempt in candidates:
                 if record.get('dispatch')==dispatch:attempt=record['attempt']
-                record.update(thread=binding['thread'],message_id=message['id'],dispatch=dispatch,attempt=attempt)
+                record.update(thread=binding['thread'],message_id=message['id'],dispatch=dispatch,
+                              attempt=attempt,retry=message.get('wake_retry',0))
                 ipc.write_receipt(path,record)
+            batch=[m for m,_,_,_ in candidates]
+            tg.report_wake(conf,batch,'waking')
             try:
-                receipt=deliver(binding,notice([m for m,_,_,_ in candidates],binding,binding['config']),key,folder/dispatch)
+                receipt=deliver(binding,notice(batch,binding,binding['config']),key,folder/dispatch)
                 if receipt.get('status')=='accepted':
-                    ipc.write_receipt(folder/'turn-scope.json',{'turn':receipt['turn_id'],'conversation_id':selected})
+                    ipc.write_receipt(folder/'turn-scope.json',{'turn':receipt['turn_id'],'thread':binding['thread'],'conversation_id':selected})
+                    tg.report_wake(conf,batch,'started')
                 else:held=True
-            except (ipc.RpcError,OSError,subprocess.TimeoutExpired):held=True
+            except (ipc.RpcError,OSError,subprocess.TimeoutExpired):
+                held=True
+                if ipc.load_json(folder/dispatch).get('status')=='submitting':
+                    attention.extend(batch)
+    tg.report_wake(conf,started,'started')
+    tg.report_wake(conf,attention,'attention')
+    if health and (attention or held):health.set('needs_attention')
     tg.codex_report_activity(conf,{'session_id':binding['thread']},bool(transcript.turn and transcript.busy),str(folder/'activity.json'))
     bridge.forward_progress(conf,binding['thread'],transcript,folder,messages)
     ipc.write_receipt(folder/'status.json',{'status':'needs_attention' if attention else 'delivery_pending' if held else 'listening',
@@ -151,6 +185,11 @@ def agent_step(conf,binding,folder,transcript,deliver=ipc.deliver):
 def service(conf):
     folder=runtime(conf);binding=ipc.load_json(folder/'binding.json')
     if not binding.get('thread'):raise RuntimeError('Bind the intended session first')
+    with tg.ReceiverHeartbeat(conf,binding,folder) as health:
+        service_loop(conf,folder,binding,health)
+
+
+def service_loop(conf,folder,binding,health):
     sources=[Path(tg.__file__),Path(__file__),Path(bridge.__file__),Path(ipc.__file__)]
     stamp=lambda:tuple((path.stat().st_mtime_ns,path.stat().st_size) for path in sources)
     initial=stamp()
@@ -167,14 +206,17 @@ def service(conf):
                         validate(conf,binding)
                         bridge.step(conf,Path(binding['config']),binding['thread'],transcript,bridge.runtime(conf))
                         ipc.write_receipt(folder/'status.json',ipc.load_json(bridge.runtime(conf)/'status.json'))
-                    else:agent_step(conf,binding,folder,transcript)
+                    else:agent_step(conf,binding,folder,transcript,health=health)
+                    if binding.get('development'):health.set('working' if transcript.busy else 'listening')
                     # The supervisor reloads updated code, preserving all durable receipts.
                     if stamp()!=initial:return
                     tg.schedule_update(conf)
                     delay=1
         except (Exception,SystemExit) as error:
+            offline=isinstance(error,(OSError,ipc.RpcError,tg.NetError)) or isinstance(error,SystemExit) and error.code==3
+            health.set('waiting_session' if isinstance(error,ipc.RpcError) else 'reconnecting' if offline else 'needs_attention')
             try:
-                ipc.write_receipt(folder/'status.json',{'status':'offline' if isinstance(error,(OSError,ipc.RpcError,tg.NetError)) or isinstance(error,SystemExit) and error.code==3 else 'needs_attention',
+                ipc.write_receipt(folder/'status.json',{'status':'offline' if offline else 'needs_attention',
                                   'pid':os.getpid(),'heartbeat':time.time(),'error':type(error).__name__,'thread':binding['thread']})
             except OSError:pass
             try:conf.__init__(binding['config'])
@@ -192,18 +234,22 @@ def unlocked(session):
     except OSError:return False
 
 
+def supervisor_key(binding):
+    return str(uuid.uuid5(uuid.UUID(binding['thread']),'telegent-receiver-supervisor'))
+
+
 def supervise(conf,config):
     folder=runtime(conf);binding=ipc.load_json(folder/'binding.json');delay=1
-    key=str(uuid.uuid5(uuid.UUID(binding['thread']),'telegent-receiver-supervisor'))
+    key=supervisor_key(binding)
     try:
-        with bridge.session_lock(key):
+        with bridge.session_lock(key),tg.receiver_lock_owner(bridge.session_lock_path(key),config):
             while not (folder/'stop').exists():
                 try:
                     options={'creationflags':subprocess.CREATE_NO_WINDOW} if os.name=='nt' else {'start_new_session':True}
                     child=subprocess.Popen(command(config,'run'),cwd=binding['cwd'],stdin=subprocess.DEVNULL,**options)
                     try:ipc.write_receipt(folder/'supervisor.json',{'pid':os.getpid(),'worker_pid':child.pid,'started_at':time.time()})
                     except OSError:pass
-                    child.wait()
+                    tg.wait_receiver_worker(child,folder)
                 except OSError:pass
                 if (folder/'stop').exists():break
                 time.sleep(delay);delay=min(delay*2,30)
@@ -233,16 +279,18 @@ def startup(conf,config,enable):
 def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--config',required=True)
     sub=parser.add_subparsers(dest='action',required=True)
-    p=sub.add_parser('bind');p.add_argument('--session',required=True);p.add_argument('--cwd',default=os.getcwd());p.add_argument('--development',action='store_true')
-    p=sub.add_parser('start');p.add_argument('--startup',action='store_true')
+    p=sub.add_parser('bind');p.add_argument('--session',required=True);p.add_argument('--cwd',default=os.getcwd());p.add_argument('--development',action='store_true');p.add_argument('--rebind',action='store_true')
+    p=sub.add_parser('start');p.add_argument('--startup',action='store_true');p.add_argument('--resume',action='store_true')
     sub.add_parser('run');sub.add_parser('supervise');sub.add_parser('status');sub.add_parser('stop')
     p=sub.add_parser('observe');p.add_argument('id',type=int)
     sub.add_parser('probe');p=sub.add_parser('observe-probe');p.add_argument('nonce')
     p=sub.add_parser('startup');p.add_argument('mode',choices=('on','off'))
     args=parser.parse_args();conf=tg.Conf(args.config);folder=runtime(conf)
     if args.action=='bind':
-        print(json.dumps(bind(conf,args.config,args.session,args.cwd,args.development)));return
-    if args.action=='status':print(json.dumps(ipc.load_json(folder/'status.json')));return
+        try:binding=bind(conf,args.config,args.session,args.cwd,args.development,args.rebind)
+        except (RuntimeError,OSError,ValueError) as error:parser.exit(1,str(error)+'\n')
+        print(json.dumps(binding));return
+    if args.action=='status':print(json.dumps(tg.receiver_status(folder)));return
     if args.action=='observe':observe(conf,args.id);return
     if args.action in ('probe','observe-probe'):probe(conf,getattr(args,'nonce',None));return
     if args.action=='stop':(folder/'stop').touch();return
@@ -250,18 +298,23 @@ def main():
     binding=ipc.load_json(folder/'binding.json')
     if not binding:raise RuntimeError('Bind the intended session first')
     if args.action=='start':
-        if args.startup:startup(conf,args.config,True)
+        if args.resume and (folder/'stop').exists():return
+        key=supervisor_key(binding);running=not unlocked(key)
+        if running and not tg.receiver_owns_lock(bridge.session_lock_path(key),args.config):
+            parser.exit(1,'Сессия Codex уже занята слушателем; выбери отдельную сессию\n')
         if (folder/'stop').exists():
+            if args.resume:return
             deadline=time.time()+35
-            supervisor_key=str(uuid.uuid5(uuid.UUID(binding['thread']),'telegent-receiver-supervisor'))
-            while (not unlocked(binding['thread']) or not unlocked(supervisor_key)) and time.time()<deadline:time.sleep(.2)
-            if not unlocked(binding['thread']) or not unlocked(supervisor_key):raise RuntimeError('Previous receiver is still stopping; its stop request was preserved')
+            while (not unlocked(binding['thread']) or not unlocked(key)) and time.time()<deadline:time.sleep(.2)
+            if not unlocked(binding['thread']) or not unlocked(key):raise RuntimeError('Previous receiver is still stopping; its stop request was preserved')
             (folder/'stop').unlink(missing_ok=True)
-        if not unlocked(str(uuid.uuid5(uuid.UUID(binding['thread']),'telegent-receiver-supervisor'))):return
+            running=False
+        if args.startup:startup(conf,args.config,True)
+        if running:print('Слушатель Codex для этого аккаунта уже запущен.');return
         options={'creationflags':subprocess.CREATE_NO_WINDOW} if os.name=='nt' else {'start_new_session':True}
         with (folder/'stdout.log').open('ab') as stdout,(folder/'stderr.log').open('ab') as stderr:
             child=subprocess.Popen(command(args.config),cwd=binding['cwd'],stdin=subprocess.DEVNULL,stdout=stdout,stderr=stderr,**options)
-        print('Receiver started:',child.pid);return
+        print(f'Процесс слушателя Codex запущен (PID {child.pid}). Готовность показывает codex listener-status.');return
     if args.action=='supervise':supervise(conf,args.config);return
     os.chdir(binding['cwd']);service(conf)
 
