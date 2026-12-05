@@ -18,7 +18,7 @@ CACHED_KEYS = ('cached_tokens', 'cachedTokens', 'cached', 'input_cache_read', 'c
 TIMESTAMP_KEYS = ('timestamp', 'ts', 'created_at', 'createdAt', 'time')
 EVENT_KEYS = {'turn_id', 'client', 'model', 'input_tokens', 'output_tokens', 'cached_tokens', 'timestamp'}
 CURRENT_KEYS = {'native_id', 'turn_id', 'agent_id', 'client', 'model', 'input_tokens', 'output_tokens',
-                'cached_tokens', 'timestamp', 'has_usage'}
+                'cached_tokens', 'timestamp', 'has_usage', 'last_input', 'last_output', 'last_cached'}
 _MISSING = object()
 
 
@@ -256,16 +256,24 @@ class UsageReporter:
         current = self.current
         model = _model(record.get('model'))
         if current['has_usage']:
-            current['input_tokens'] += input_tokens
-            current['output_tokens'] += output_tokens
-            current['cached_tokens'] = (current['cached_tokens'] + cached_tokens
-                                        if current['cached_tokens'] is not None and cached_tokens is not None else None)
+            for field, last, value in (('input_tokens', 'last_input', input_tokens),
+                                       ('output_tokens', 'last_output', output_tokens),
+                                       ('cached_tokens', 'last_cached', cached_tokens)):
+                if value is None:
+                    continue
+                previous = current.get(last)
+                if previous is not None:
+                    current[field] = (current[field] or 0) + (value - previous if value >= previous else value)
+                current[last] = value
             if current['model'] != model:
                 current['model'] = None
         else:
             current['input_tokens'] = input_tokens
             current['output_tokens'] = output_tokens
             current['cached_tokens'] = cached_tokens
+            current['last_input'] = input_tokens
+            current['last_output'] = output_tokens
+            current['last_cached'] = cached_tokens
             current['model'] = model
             current['has_usage'] = True
         current['timestamp'] = _timestamp([record], current['timestamp'])
