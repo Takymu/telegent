@@ -1,0 +1,6 @@
+{
+  "nodes": [
+    "cluster/node-a.json",
+    "cluster/node-b.json"
+  ]
+}

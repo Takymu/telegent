@@ -42,27 +42,53 @@ p { color: var(--muted); margin: 0; }
   } catch (e) {}
   if (m || out || inv) history.replaceState(null, "", location.pathname);
   try {
-    // the GitHub API sees the phone's push within a minute; raw.githubusercontent.com may lag up to
-    // 5 minutes but has no hourly limit, so it is the fallback
+    const candidates = [];
+    let why = "";
+    const valid = u => /^https:\/\/[a-z0-9.-]+$/i.test(u);
+    try {
+      const response = await fetch("cluster/index.json", {cache: "no-store", credentials: "omit"});
+      if (response.ok) {
+        const index = await response.json();
+        for (const path of Array.isArray(index.nodes) ? index.nodes : []) {
+          if (typeof path !== "string" || !/^cluster\/[A-Za-z0-9._-]+\.json$/.test(path)) continue;
+          try {
+            const r = await fetch(path, {cache: "no-store", credentials: "omit"});
+            if (!r.ok) continue;
+            const manifest = await r.json(), u = typeof manifest.url === "string" ? manifest.url.replace(/\/$/, "") : "";
+            if (valid(u) && !candidates.includes(u)) candidates.push(u);
+          } catch (e) { why = e.message; }
+        }
+      }
+    } catch (e) { why = e.message; }
+    // The single-node publication remains a fallback for older deployments.
     const sources = [
       ["https://api.github.com/repos/" + repo + "/contents/url.txt?ref=gh-pages", {headers: {"Accept": "application/vnd.github.raw"}}],
       ["https://raw.githubusercontent.com/" + repo + "/gh-pages/url.txt?t=" + Date.now(), {cache: "no-store"}],
     ];
-    let url = null, why = "";
     for (const [src, opts] of sources) {
       try {
         const r = await fetch(src, opts);
         if (!r.ok) { why = "HTTP " + r.status; continue; }
-        const u = (await r.text()).trim();
-        if (/^https:\/\/[a-z0-9.-]+$/i.test(u)) { url = u; break; }
-        why = "в url.txt не адрес";
+        const u = (await r.text()).trim().replace(/\/$/, "");
+        if (valid(u) && !candidates.includes(u)) candidates.push(u);
       } catch (e) { why = e.message; }
     }
-    if (!url) throw new Error(why);
-    s.textContent = "Перехожу на " + url + " …";
-    location.replace(url + "/" + (inv ? "#invite=" + inv[1] : tok ? "#token=" + tok : ""));
+    for (const url of candidates) {
+      try {
+        const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 7000);
+        const response = await fetch(url + "/api/info", {cache: "no-store", credentials: "omit", signal: controller.signal});
+        clearTimeout(timer);
+        if (!response.ok) continue;
+        const info = await response.json();
+        if (!info.version || !Array.isArray(info.types)) continue;
+        s.textContent = "Перехожу на " + url + " …";
+        location.replace(url + "/" + (inv ? "#invite=" + inv[1] : tok ? "#token=" + tok : ""));
+        return;
+      } catch (e) { why = e.message; }
+    }
+    throw new Error(why || "нет доступных узлов");
   } catch (e) {
-    s.textContent = "Не удалось узнать адрес сервера (" + e.message + "). Обнови страницу через минуту.";
+    s.textContent = "Не удалось найти доступный сервер (" + e.message + "). Обнови страницу через минуту.";
   }
 })();
 </script>
