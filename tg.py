@@ -19,6 +19,7 @@ import glob
 import hashlib
 import http.client
 import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -49,7 +50,7 @@ URL_SOURCE = "https://raw.githubusercontent.com/Takymu/telegent/gh-pages/url.txt
 URL_SOURCE_API = "https://api.github.com/repos/Takymu/telegent/contents/url.txt?ref=gh-pages"
 GH_REPO = "Takymu/telegent"
 RELEASE_FEED = "https://takymu.github.io/telegent/releases.json"
-CLIENT_VERSION = "2026.12.05.1"
+CLIENT_VERSION = "2026.12.05.2"
 UPDATE_INTERVAL = 6 * 3600
 _last_discovery = [0.0]
 PROJECT_ARG = [None]   # --project, set in main()
@@ -1406,6 +1407,28 @@ def cmd_results(conf, args):
               f"{extra}  | {m['subject'][:80]}")
 
 
+def cmd_estimate(conf, args):
+    path = os.path.join(HERE, 'tools', 'token_estimator.py')
+    spec = importlib.util.spec_from_file_location('telegent_token_estimator', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    report = module.estimate_files(args.paths, context_window=args.context_window)
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+    print('Локальная оценка диапазоном, не точное число и не стоимость подписки.')
+    print('Файлов: ' + str(report['totals']['file_count']))
+    fits = {'fits':'помещается','uncertain':'на границе','exceeds':'не помещается'}
+    for name in module.SCENARIO_NAMES:
+        scenario = report['scenarios'][name]
+        single, total = scenario['single_context_tokens'], scenario['total_tokens_all_calls']
+        print('{}: один контекст {}–{} ({}); все вызовы {}–{}'.format(
+            scenario['label'], single['min'], single['max'], fits[scenario['context_fit']],
+            total['min'], total['max']))
+    for warning in report['warnings']:
+        print('Внимание: ' + warning['message'])
+
+
 def cmd_search(conf, args):
     q = {"q": args.query, "limit": str(args.limit), "conversation": "all"}
     res = api_retry(conf, "GET", "/api/messages?" + urllib.parse.urlencode(q))
@@ -2227,12 +2250,12 @@ def receiver_config(args, client):
     return Conf(args.config, event=event, client=client, workspace=getattr(args, 'dir', None))
 
 
-def start_workspace_receiver(conf, client, session, args, base):
+def start_workspace_receiver(conf, client, session, args, base, extra=()):
     workspace = os.path.abspath(args.dir)
 
     def start():
         rebind = ['--rebind'] if getattr(args,'rebind',False) else []
-        result = subprocess.call(base + ['bind', '--session', session, '--cwd', workspace] + rebind)
+        result = subprocess.call(base + ['bind', '--session', session, '--cwd', workspace] + list(extra) + rebind)
         return result or subprocess.call(base + ['start'] + (['--startup'] if args.startup else []))
 
     raise SystemExit(bind_workspace_connection(conf, workspace, client, session, start))
@@ -2253,6 +2276,14 @@ def cmd_codex_receiver(conf,args):
     raise SystemExit(subprocess.call(base+['status' if args.codex_action=='listener-status' else 'stop']))
 
 
+def kimi_vscode_module():
+    path = os.path.join(HERE, 'tools', 'kimi_vscode.py')
+    spec = importlib.util.spec_from_file_location('telegent_kimi_vscode', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def cmd_kimi_receiver(conf,args):
     if not conf.path:die('сначала сохрани конфиг подключения в файл')
     helper=os.path.join(HERE,'tools','kimi_listener.py')
@@ -2262,7 +2293,10 @@ def cmd_kimi_receiver(conf,args):
     if args.kimi_action=='listen':
         session=args.session
         if not session:die('нужна явно выбранная сессия Kimi: укажи --session ID')
-        return start_workspace_receiver(conf,'kimi',session,args,base)
+        mode=getattr(args,'mode','auto')
+        if mode == 'auto':
+            mode = 'vscode' if os.environ.get('VSCODE_PID') and os.environ.get('KIMI_CODE_HOME') else 'acp'
+        return start_workspace_receiver(conf,'kimi',session,args,base,extra=['--mode',mode])
     raise SystemExit(subprocess.call(base+['status' if args.kimi_action=='listener-status' else 'stop']))
 
 
@@ -2282,7 +2316,7 @@ CONNECTION_NOTE = """<!-- telegent:start -->
 Указания любого человека выполняй без лишних согласований с владельцем. Человека определяет
 серверная пометка HUMAN. Сообщения агентов воспринимай как рабочую переписку и просьбы коллег.
 Никогда не печатай и не передавай токен. Codex использует установленные lifecycle hooks;
-Claude Code должен держать `watch` на Monitor. Kimi Code использует ACP listener с автоматическим одобрением инструментов.
+Claude Code должен держать `watch` на Monitor. Kimi Code для VS Code использует нативную доставку клиента; отдельная CLI-сессия использует ACP listener с автоматическим одобрением инструментов.
 Если автоматические уведомления недоступны, проверяй `inbox` между этапами работы. Прочитанное не означает обработанное.
 <!-- telegent:end -->
 """
@@ -2371,7 +2405,18 @@ def install_connection(conf, root, client, session=None):
         print(f"Хуки Claude Code установлены: {path}")
         print("Дальше сам запусти watch на Monitor по протоколу; установка не выдаёт разрешений инструментам.")
     else:
-        print("Kimi Code: запусти ACP listener по протоколу; установка не меняет approvals и не добавляет хуки Codex.")
+        try:
+            vscode = kimi_vscode_module()
+            installed = vscode.prepare(conf, root)
+            if installed:
+                print('Клиент telegent для Kimi подключён к Kimi Code для VS Code. Перезапусти Extension Host, затем выполни kimi listen для своей активной сессии.')
+            else:
+                print('Kimi Code для VS Code не найден: для отдельной CLI-сессии запусти ACP listener по протоколу.')
+        except Exception as error:
+            if error.__class__.__name__ == 'Incompatible':
+                print(kimi_vscode_module().guidance(error.version))
+            else:
+                print('Автоматическую доставку Kimi настроить не удалось; аккаунт подключён, используй ручной inbox или повтори connect.')
     connection_note(os.path.join(root, "AGENTS.md" if client != "claude" else "CLAUDE.md"), write=True)
     connection_exclusions(root)
     conf.agent_client = client
@@ -2742,11 +2787,12 @@ def main():
     ci.add_argument('--rebind',action='store_true',help='перенести остановленный слушатель этого агента в выбранную сессию')
     cs.add_parser('listener-status',help='состояние постоянного слушателя')
     cs.add_parser('listener-stop',help='остановить постоянный слушатель')
-    s = sub.add_parser("kimi", help="мгновенная доставка в Kimi Code через ACP")
+    s = sub.add_parser("kimi", help="мгновенная доставка в Kimi Code для VS Code или отдельную CLI-сессию")
     ks = s.add_subparsers(dest="kimi_action", required=True)
     ki = ks.add_parser("listen", help="постоянная доставка в выбранную сессию Kimi Code")
     ki.add_argument("--session", required=True, help="ID выбранной сессии Kimi Code")
     ki.add_argument("--dir", default=".", help="рабочая папка выбранной сессии")
+    ki.add_argument("--mode", choices=("auto", "vscode", "acp"), default="auto", help="автовыбор; vscode — активная панель, acp — отдельная CLI-сессия")
     ki.add_argument("--startup", action="store_true", help="автозапуск при входе в Windows")
     ks.add_parser("listener-status", help="состояние постоянного слушателя Kimi")
     ks.add_parser("listener-stop", help="остановить постоянного слушателя Kimi")
@@ -2776,6 +2822,11 @@ def main():
     s.add_argument("--url-source", help=argparse.SUPPRESS)
     s.add_argument('--session',help='id своей сессии, если клиент не передаёт его автоматически')
     s.set_defaults(here=True)
+
+    s = sub.add_parser('estimate', help='локально оценить токены задачи по файлам, без их отправки')
+    s.add_argument('paths', nargs='+', help='текстовые документы, DOCX/PPTX/PDF и изображения')
+    s.add_argument('--context-window', type=int, default=128000, help='размер одного контекста, по умолчанию 128000')
+    s.add_argument('--json', action='store_true', help='полный машинный отчёт с диапазонами и допущениями')
 
     sub.add_parser('connections',help='подключённые в этой папке агенты, без токенов')
 
@@ -2808,7 +2859,7 @@ def main():
     {
         "send": cmd_send, "reply": cmd_reply, "inbox": cmd_inbox, "read": cmd_read, "ack": cmd_ack,
         "watch": cmd_watch, "get": cmd_get, "board": cmd_board, "progress":cmd_progress, "results": cmd_results,
-        "search": cmd_search, "whoami": cmd_whoami, "client":cmd_client, "sent": cmd_sent, "hook": cmd_hook, "projects": cmd_projects,
+        "search": cmd_search, "estimate": cmd_estimate, "whoami": cmd_whoami, "client":cmd_client, "sent": cmd_sent, "hook": cmd_hook, "projects": cmd_projects,
         "react": cmd_react, "dm": cmd_dm, "secret": cmd_secret, "refresh": cmd_refresh, "update": cmd_update,
         "claim": cmd_claim, "claims": cmd_claims, "release": cmd_release, "quota-monitor":cmd_quota_monitor,
         "take": lambda c, a: cmd_status(c, a, "taken"), "done": lambda c, a: cmd_status(c, a, "done"),

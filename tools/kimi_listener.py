@@ -1,4 +1,4 @@
-"""Durable Kimi Code ACP receiver with automatic tool approvals."""
+"""Durable Kimi Code receiver for native VS Code and separate ACP sessions."""
 import argparse
 from contextlib import contextmanager
 import hashlib
@@ -16,7 +16,10 @@ import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tg
+import kimi_vscode
+import usage_reporter
 
 
 class AcpError(RuntimeError):
@@ -75,12 +78,14 @@ def validate(conf, binding):
     return me
 
 
-def bind(conf, config, session, cwd):
+def bind(conf, config, session, cwd, mode='acp'):
     if not session or len(session) > 300:
         raise RuntimeError('A concrete Kimi session id is required')
     cwd = Path(cwd).resolve()
     if not cwd.is_dir():
         raise RuntimeError('Session workspace does not exist')
+    if mode == 'vscode' and kimi_vscode.prepare(conf, cwd) is None:
+        raise RuntimeError('Kimi Code для VS Code не найден; выбери отдельную CLI-сессию с --mode acp')
     me = tg.api_retry(conf, 'GET', '/api/me')
     binding = {
         'thread': session,
@@ -89,9 +94,13 @@ def bind(conf, config, session, cwd):
         'account_id': me['id'],
         'project_id': (me.get('project') or {}).get('id'),
         'kimi_cli': os.environ.get('KIMI_CLI') or 'kimi',
+        'mode': mode,
     }
     validate(conf, binding)
     old = load_json(runtime(conf) / 'binding.json')
+    if old:
+        old = dict(old)
+        old.setdefault('mode', 'acp')
     if old and old != binding:
         raise RuntimeError('A different explicit binding already exists; left unchanged')
     key = supervisor_key(binding)
@@ -99,11 +108,12 @@ def bind(conf, config, session, cwd):
         if old == binding and tg.receiver_owns_lock(runtime_lock(key), config):
             return old
         raise RuntimeError('Сессия Kimi уже занята слушателем; выбери отдельную сессию')
-    client = Acp(binding)
-    try:
-        client.start()
-    finally:
-        client.close()
+    if mode == 'acp':
+        client = Acp(binding)
+        try:
+            client.start()
+        finally:
+            client.close()
     write_receipt(runtime(conf) / 'binding.json', binding)
     return binding
 
@@ -313,14 +323,16 @@ class NativeActivity:
         self.reported = None
         self.reported_at = 0
         self.tool_steps = set()
+        self.reporter = None
 
     def discover(self):
         if self.path:
             return self.path
         sessions = Path.home() / '.kimi-code' / 'sessions'
         try:
+            session_name = self.binding['thread'] if self.binding['thread'].startswith('session_') else 'session_' + self.binding['thread']
             for workspace in sessions.iterdir():
-                candidate = workspace / ('session_' + self.binding['thread']) / 'agents/main/wire.jsonl'
+                candidate = workspace / session_name / 'agents/main/wire.jsonl'
                 if candidate.is_file():
                     self.path = candidate
                     break
@@ -348,6 +360,12 @@ class NativeActivity:
         path = self.discover()
         if not path:
             return None
+        if self.reporter is None:
+            self.reporter = usage_reporter.UsageReporter(self.conf, str(path))
+        try:
+            self.reporter.poll()
+        except (tg.NetError, OSError, ValueError, TypeError):
+            pass
         try:
             with path.open(encoding='utf-8') as stream:
                 stream.seek(self.offset)
@@ -384,6 +402,8 @@ class NativeActivity:
 
 
 def agent_step(conf, binding, folder, acp_factory=Acp, health=None, native=None):
+    if acp_factory is Acp and binding.get('mode') == 'vscode':
+        acp_factory = kimi_vscode.Vscode
     me = validate(conf, binding)
     if native:native.poll()
     if health:health.set('listening')
@@ -489,7 +509,8 @@ def agent_step(conf, binding, folder, acp_factory=Acp, health=None, native=None)
     write_receipt(folder / 'status.json', {
         'status': status,
         'pid': os.getpid(), 'heartbeat': time.time(), 'thread': binding['thread'],
-        'auto_approve': True,
+        'auto_approve': binding.get('mode') != 'vscode',
+        'mode': binding.get('mode', 'acp'),
     })
     tg.api_retry(conf, 'GET', '/api/wait?after=' + str(me['last_id']) + '&for_me=1&full=0&timeout=4', timeout=10)
 
@@ -508,7 +529,7 @@ def service(conf):
 
 
 def service_loop(conf,folder,binding,health,native):
-    sources = [Path(tg.__file__), Path(__file__)]
+    sources = [Path(tg.__file__), Path(__file__), Path(kimi_vscode.__file__)]
     stamp = lambda: tuple((path.stat().st_mtime_ns, path.stat().st_size) for path in sources)
     initial = stamp()
     delay = 1
@@ -518,7 +539,8 @@ def service_loop(conf,folder,binding,health,native):
             tg.schedule_update(conf)
             if not ready:
                 validate(conf,binding)
-                client = Acp(binding)
+                client_class = kimi_vscode.Vscode if binding.get('mode') == 'vscode' else Acp
+                client = client_class(binding)
                 try:
                     client.start()
                 finally:
@@ -655,6 +677,7 @@ def main():
     p = sub.add_parser('bind')
     p.add_argument('--session', required=True)
     p.add_argument('--cwd', default=os.getcwd())
+    p.add_argument('--mode', dest='bind_mode', choices=('acp', 'vscode'), default='acp')
     p = sub.add_parser('start')
     p.add_argument('--startup', action='store_true')
     sub.add_parser('run')
@@ -668,9 +691,11 @@ def main():
     folder = runtime(conf)
     if args.action == 'bind':
         try:
-            binding = bind(conf, args.config, args.session, args.cwd)
+            binding = bind(conf, args.config, args.session, args.cwd, args.bind_mode)
         except AcpError as error:
             parser.exit(1, acp_error_text(error) + '\n')
+        except kimi_vscode.Incompatible as error:
+            parser.exit(1, kimi_vscode.guidance(error.version) + '\n')
         except (RuntimeError, OSError) as error:
             parser.exit(1, str(error) + '\n')
         print(json.dumps(binding, ensure_ascii=False))

@@ -1,0 +1,296 @@
+"""Native VS Code delivery support for the telegent Kimi client."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import tg
+
+MARKER = "telegent:kimi-client"
+TESTED_KIMI_VERSION = "0.9.3"
+IMPORT = 'import { activateTelegent as __telegentKimiActivate, deactivateTelegent as __telegentKimiDeactivate } from "./telegent-kimi.js"; // ' + MARKER
+
+
+class Incompatible(RuntimeError):
+    def __init__(self, version, reason):
+        super().__init__(reason)
+        self.version = version or "unknown"
+        self.reason = reason
+
+
+class VscodeError(OSError):
+    pass
+
+
+def bootstrap_path():
+    return Path(os.path.expanduser("~")) / ".telegent" / "kimi-vscode.json"
+
+
+def read_json(path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def normalize(path):
+    value = os.path.normcase(os.path.realpath(os.path.abspath(path)))
+    return value.replace("\\", "/")
+
+
+def extension_root(explicit=None):
+    candidates = []
+    if explicit or os.environ.get("TELEGENT_KIMI_VSCODE_EXTENSION"):
+        candidates.append(Path(explicit or os.environ["TELEGENT_KIMI_VSCODE_EXTENSION"]))
+    else:
+        home = Path(os.path.expanduser("~"))
+        for folder in (".vscode/extensions", ".vscode-insiders/extensions", ".vscode-oss/extensions"):
+            root = home / folder
+            if root.is_dir():
+                candidates.extend(path for pattern in ("moonshot-ai.kimi-code-*", "takumy.kimi-code-messages-fixed-*")
+                                  for path in root.glob(pattern) if path.is_dir())
+    found = []
+    supported = {("moonshot-ai", "kimi-code"), ("takumy", "kimi-code-messages-fixed")}
+    for path in candidates:
+        manifest = read_json(path / "package.json")
+        identity = (str(manifest.get("publisher", "")).lower(), str(manifest.get("name", "")).lower())
+        if identity in supported and (path / "dist" / "extension.js").is_file():
+            try:
+                stamp = (path / "dist" / "extension.js").stat().st_mtime_ns
+            except OSError:
+                continue
+            priority = 1 if identity == ("takumy", "kimi-code-messages-fixed") else 0
+            found.append((priority, stamp, path, manifest))
+    if not found:
+        return None
+    return max(found, key=lambda row: (row[0], row[1]))[2]
+
+
+def patch_source(text, version):
+    if MARKER in text:
+        required = [IMPORT, "__telegentKimiActivate(", "__telegentKimiDeactivate("]
+        if all(item in text for item in required):
+            legacy = 'log).catch(() => undefined); // ' + MARKER
+            if legacy in text:
+                return text.replace(
+                    legacy,
+                    'log).catch((error) => log("telegent client for Kimi: " + error.message)); // ' + MARKER,
+                    1,
+                )
+            return text
+        raise Incompatible(version, "partial existing integration")
+    import_anchor = 'import * as vscode from "vscode";'
+    providers = re.findall(r"\b([A-Za-z_$][\w$]*)\s*=\s*new KimiWebviewProvider\(", text)
+    capabilities = all(re.search(r"\b" + name + r"\s*\(", text) for name in ("getSession", "prompt", "steer"))
+    activation_pattern = re.compile(r"\n([ \t]*)log\(\"Kimi Code activated\"\);")
+    activations = list(activation_pattern.finditer(text))
+    deactivations = list(re.finditer(r"async function deactivate\(\) \{", text))
+    if not capabilities or text.count(import_anchor) != 1 or len(providers) != 1 or len(activations) != 1 or len(deactivations) != 1:
+        raise Incompatible(version, "required activation or session capabilities were not found")
+    provider = providers[0]
+
+    def inject_activation(match):
+        indent = match.group(1)
+        return (f'\n{indent}void __telegentKimiActivate({provider}, context, '
+                f'vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || "", log)'
+                f'.catch((error) => log("telegent client for Kimi: " + error.message)); // {MARKER}'
+                f'\n{indent}log("Kimi Code activated");')
+
+    text, activation_count = activation_pattern.subn(inject_activation, text, count=1)
+    text, deactivation_count = re.subn(
+        r"async function deactivate\(\) \{",
+        "async function deactivate() {\n\tawait __telegentKimiDeactivate().catch(() => undefined); // " + MARKER,
+        text,
+        count=1,
+    )
+    if activation_count != 1 or deactivation_count != 1:
+        raise Incompatible(version, "activation capabilities changed while patching")
+    return text.replace(import_anchor, import_anchor + "\n" + IMPORT, 1)
+
+
+def atomic_bytes(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_bytes(data)
+    if path.exists():
+        os.chmod(temporary, path.stat().st_mode)
+    os.replace(temporary, path)
+
+
+def install_extension(root):
+    root = Path(root)
+    manifest = read_json(root / "package.json")
+    version = str(manifest.get("version") or "unknown")
+    extension = root / "dist" / "extension.js"
+    try:
+        original = extension.read_bytes()
+        text = original.decode("utf-8")
+    except (OSError, UnicodeError) as error:
+        raise Incompatible(version, "extension entry point is unreadable") from error
+    patched = patch_source(text, version)
+    bridge_source = Path(__file__).with_name("kimi_vscode_bridge.js")
+    try:
+        bridge = bridge_source.read_bytes()
+        compile_bridge = bridge.decode("utf-8")
+    except (OSError, UnicodeError) as error:
+        raise Incompatible(version, "client integration file is unavailable") from error
+    if "activateTelegent" not in compile_bridge or "deactivateTelegent" not in compile_bridge:
+        raise Incompatible(version, "client integration file is incomplete")
+    encoded = patched.encode("utf-8")
+    backup_root = Path(os.path.expanduser("~")) / ".telegent" / "kimi-vscode-backups"
+    backup = backup_root / (hashlib.sha256(original).hexdigest() + ".js")
+    if MARKER not in text and not backup.exists():
+        atomic_bytes(backup, original)
+    atomic_bytes(root / "dist" / "telegent-kimi.js", bridge)
+    try:
+        atomic_bytes(extension, encoded)
+    except Exception:
+        if MARKER not in text and backup.exists():
+            atomic_bytes(extension, backup.read_bytes())
+        raise
+    return {
+        "root": str(root),
+        "version": version,
+        "source_sha256": hashlib.sha256(original).hexdigest(),
+        "patched_sha256": hashlib.sha256(encoded).hexdigest(),
+        "backup": str(backup),
+    }
+
+
+def register(conf, cwd):
+    cwd = str(Path(cwd).resolve())
+    endpoint = Path(conf.state_path + ".kimi-receiver") / "vscode-endpoint"
+    path = bootstrap_path()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock = tg.quota_lock(str(path) + ".lock")
+    with lock:
+        document = read_json(path)
+        rows = document.get("connections") if isinstance(document.get("connections"), list) else []
+        current = next((row for row in rows if isinstance(row, dict) and normalize(row.get("cwd", "")) == normalize(cwd)), None)
+        if current is None:
+            current = {"cwd": cwd, "token": hashlib.sha256(os.urandom(32)).hexdigest()}
+            rows.append(current)
+        current["endpoint"] = str(endpoint)
+        tg.write_json_atomic(str(path), {"version": 1, "connections": rows})
+    return current
+
+
+def prepare(conf, cwd):
+    root = extension_root()
+    if root is None:
+        return None
+    result = install_extension(root)
+    result["registration"] = register(conf, cwd)
+    return result
+
+
+def version_key(value):
+    return tuple(int(part) if part.isdigit() else 0 for part in str(value).split("."))
+
+
+def guidance(extension_version, release_loader=None):
+    try:
+        if release_loader is None:
+            release = tg.validate_client_release(json.loads(tg.release_bytes(tg.RELEASE_FEED, 65536)))
+        else:
+            release = release_loader()
+        latest = str(release["version"])
+    except Exception:
+        return ("Не удалось проверить обновление клиента telegent для Kimi. Проверь подключение и повтори позже; "
+                "входящие доступны через ручной inbox.")
+    if version_key(latest) > version_key(tg.CLIENT_VERSION):
+        return ("Обнови клиент telegent для Kimi: python tg.py update. В новой версии может быть поддержка "
+                f"установленной сборки Kimi Code {extension_version}.")
+    return (f"Клиент telegent для Kimi пока не поддерживает установленную версию Kimi Code {extension_version}. "
+            f"Установи поддерживаемую версию Kimi Code {TESTED_KIMI_VERSION} или временно используй ручной inbox.")
+
+
+def registration_for(cwd):
+    document = read_json(bootstrap_path())
+    rows = document.get("connections") if isinstance(document.get("connections"), list) else []
+    for row in rows:
+        if isinstance(row, dict) and normalize(row.get("cwd", "")) == normalize(cwd):
+            return row
+    raise VscodeError("Kimi VS Code registration is missing")
+
+
+class Vscode:
+    def __init__(self, binding, prompt_timeout=600):
+        self.binding = binding
+        self.prompt_timeout = prompt_timeout
+        self.sock = None
+        self.stream = None
+        self.next_id = 0
+        self.response_seen = False
+
+    def start(self):
+        registration = registration_for(self.binding["cwd"])
+        base = Path(registration["endpoint"])
+        endpoints = sorted(base.parent.glob(base.name + "-*.json"), key=lambda path: path.stat().st_mtime_ns, reverse=True)
+        errors = []
+        for endpoint in endpoints:
+            document = read_json(endpoint)
+            if document.get("token") != registration.get("token") or document.get("host") != "127.0.0.1":
+                continue
+            try:
+                self.sock = socket.create_connection(("127.0.0.1", int(document["port"])), timeout=10)
+                self.stream = self.sock.makefile("rwb")
+                result = self.request("bind", timeout=15)
+                if result.get("ready") and result.get("prompt") and result.get("steer"):
+                    return
+            except (OSError, ValueError, KeyError) as error:
+                errors.append(str(error))
+                self.close()
+        raise VscodeError("Active Kimi VS Code session is not ready")
+
+    def request(self, method, text=None, timeout=None):
+        if self.stream is None:
+            raise VscodeError("Kimi VS Code channel is not connected")
+        self.next_id += 1
+        registration = registration_for(self.binding["cwd"])
+        request = {
+            "id": self.next_id,
+            "method": method,
+            "session": self.binding["thread"],
+            "cwd": self.binding["cwd"],
+            "token": registration["token"],
+        }
+        if text is not None:
+            request["text"] = text
+        self.sock.settimeout(timeout or self.prompt_timeout)
+        self.stream.write(json.dumps(request, ensure_ascii=False).encode("utf-8") + b"\n")
+        self.stream.flush()
+        line = self.stream.readline()
+        if not line:
+            raise VscodeError("Kimi VS Code channel closed")
+        response = json.loads(line.decode("utf-8"))
+        if response.get("id") != self.next_id:
+            raise VscodeError("Kimi VS Code channel response mismatch")
+        if response.get("error"):
+            raise VscodeError("Kimi VS Code delivery failed: " + str(response["error"]))
+        return response.get("result") or {}
+
+    def prompt(self, text):
+        result = self.request("prompt", text)
+        self.response_seen = bool(result.get("accepted"))
+        return result
+
+    def close(self):
+        stream, self.stream = self.stream, None
+        sock, self.sock = self.sock, None
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
