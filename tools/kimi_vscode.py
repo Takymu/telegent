@@ -27,6 +27,14 @@ class VscodeError(OSError):
     pass
 
 
+class VscodeWaiting(RuntimeError):
+    pass
+
+
+class VscodeSessionError(RuntimeError):
+    pass
+
+
 def bootstrap_path():
     return Path(os.path.expanduser("~")) / ".telegent" / "kimi-vscode.json"
 
@@ -143,23 +151,33 @@ def install_extension(root):
     if "activateTelegent" not in compile_bridge or "deactivateTelegent" not in compile_bridge:
         raise Incompatible(version, "client integration file is incomplete")
     encoded = patched.encode("utf-8")
+    target_bridge = root / "dist" / "telegent-kimi.js"
+    try:
+        bridge_changed = target_bridge.read_bytes() != bridge
+    except OSError:
+        bridge_changed = True
+    extension_changed = encoded != original
     backup_root = Path(os.path.expanduser("~")) / ".telegent" / "kimi-vscode-backups"
     backup = backup_root / (hashlib.sha256(original).hexdigest() + ".js")
-    if MARKER not in text and not backup.exists():
-        atomic_bytes(backup, original)
-    atomic_bytes(root / "dist" / "telegent-kimi.js", bridge)
-    try:
-        atomic_bytes(extension, encoded)
-    except Exception:
-        if MARKER not in text and backup.exists():
-            atomic_bytes(extension, backup.read_bytes())
-        raise
+    if extension_changed or bridge_changed:
+        if MARKER not in text and not backup.exists():
+            atomic_bytes(backup, original)
+        if bridge_changed:
+            atomic_bytes(target_bridge, bridge)
+        if extension_changed:
+            try:
+                atomic_bytes(extension, encoded)
+            except Exception:
+                if MARKER not in text and backup.exists():
+                    atomic_bytes(extension, backup.read_bytes())
+                raise
     return {
         "root": str(root),
         "version": version,
         "source_sha256": hashlib.sha256(original).hexdigest(),
         "patched_sha256": hashlib.sha256(encoded).hexdigest(),
         "backup": str(backup),
+        "changed": extension_changed or bridge_changed,
     }
 
 
@@ -217,7 +235,7 @@ def registration_for(cwd):
     for row in rows:
         if isinstance(row, dict) and normalize(row.get("cwd", "")) == normalize(cwd):
             return row
-    raise VscodeError("Kimi VS Code registration is missing")
+    raise VscodeWaiting("Регистрация Kimi VS Code не найдена: повтори connect из рабочей папки проекта")
 
 
 class Vscode:
@@ -234,10 +252,12 @@ class Vscode:
         base = Path(registration["endpoint"])
         endpoints = sorted(base.parent.glob(base.name + "-*.json"), key=lambda path: path.stat().st_mtime_ns, reverse=True)
         errors = []
+        matched = False
         for endpoint in endpoints:
             document = read_json(endpoint)
             if document.get("token") != registration.get("token") or document.get("host") != "127.0.0.1":
                 continue
+            matched = True
             try:
                 self.sock = socket.create_connection(("127.0.0.1", int(document["port"])), timeout=10)
                 self.stream = self.sock.makefile("rwb")
@@ -247,7 +267,13 @@ class Vscode:
             except (OSError, ValueError, KeyError) as error:
                 errors.append(str(error))
                 self.close()
-        raise VscodeError("Active Kimi VS Code session is not ready")
+                try:
+                    endpoint.unlink()
+                except OSError:
+                    pass
+        if not matched:
+            raise VscodeWaiting("Kimi bridge ещё не активен: выполни в VS Code Developer: Restart Extension Host и открой привязанную сессию")
+        raise VscodeError("Kimi VS Code bridge endpoint недоступен: " + "; ".join(errors[-3:]))
 
     def request(self, method, text=None, timeout=None):
         if self.stream is None:
@@ -273,7 +299,12 @@ class Vscode:
         if response.get("id") != self.next_id:
             raise VscodeError("Kimi VS Code channel response mismatch")
         if response.get("error"):
-            raise VscodeError("Kimi VS Code delivery failed: " + str(response["error"]))
+            code = str(response["error"])
+            if code == 'SESSION_NOT_READY':
+                raise VscodeSessionError("Привязанная сессия Kimi не открыта в этой рабочей папке: открой её или укажи другой --session")
+            if code == 'CAPABILITIES_MISSING':
+                raise VscodeSessionError("Установленная версия Kimi Code не предоставляет нужные возможности: повтори connect после обновления клиента")
+            raise VscodeError("Kimi VS Code delivery failed: " + code)
         return response.get("result") or {}
 
     def prompt(self, text):

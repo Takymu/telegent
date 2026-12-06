@@ -51,7 +51,7 @@ URL_SOURCE_API = "https://api.github.com/repos/Takymu/telegent/contents/url.txt?
 CLUSTER_INDEX = "https://takymu.github.io/telegent/cluster/index.json"
 GH_REPO = "Takymu/telegent"
 RELEASE_FEED = "https://takymu.github.io/telegent/releases.json"
-CLIENT_VERSION = "2026.12.06.1"
+CLIENT_VERSION = "2026.12.06.2"
 UPDATE_INTERVAL = 6 * 3600
 _last_discovery = [0.0]
 PROJECT_ARG = [None]   # --project, set in main()
@@ -225,6 +225,27 @@ def session_context(client=None, event=None):
     pairs = [(kind, next(filter(None, map(os.environ.get, keys)), None))
              for kind, keys in SESSION_ID_VARS.items() if not client or kind == client]
     return [(kind, value) for kind, value in pairs if value]
+
+
+def kimi_workspace_session(workspace):
+    executable = os.environ.get('KIMI_CLI') or shutil.which('kimi')
+    if not executable:
+        return None
+    try:
+        result = subprocess.run([executable, 'session', 'list', '--all', '--json'],
+                                capture_output=True, text=True, encoding='utf-8', timeout=8)
+        if result.returncode != 0:
+            return None
+        rows = json.loads(result.stdout)
+    except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
+        return None
+    if not isinstance(rows, list):
+        return None
+    root = os.path.normcase(os.path.realpath(workspace))
+    sessions = {row.get('id') for row in rows if isinstance(row, dict) and isinstance(row.get('id'), str)
+                and row.get('id') and not row.get('archived') and row.get('workDir')
+                and os.path.normcase(os.path.realpath(row['workDir'])) == root}
+    return next(iter(sessions)) if len(sessions) == 1 else None
 
 
 def connection_root(start=None):
@@ -1784,6 +1805,9 @@ def receiver_status(folder):
         status.update(heartbeat)
     if status.get('heartbeat') and time.time() - status['heartbeat'] >= 45:
         status['status'] = 'offline'
+    if status.get('status') in ('listening', 'working'):
+        status.pop('error', None)
+        status.pop('detail', None)
     return status
 
 
@@ -2322,11 +2346,14 @@ def cmd_kimi_receiver(conf,args):
         die('для мгновенного пробуждения нужен полный клон: git clone https://github.com/Takymu/telegent; затем запусти telegent/tg.py kimi listen из рабочего проекта')
     base=[sys.executable,'-X','utf8',helper,'--config',conf.path]
     if args.kimi_action=='listen':
-        session=args.session
-        if not session:die('нужна явно выбранная сессия Kimi: укажи --session ID')
+        session=getattr(args,'session',None)
+        if not session:
+            context=session_context('kimi')
+            session=context[0][1] if context else kimi_workspace_session(os.path.abspath(args.dir))
+        if not session:die('не удалось однозначно определить сессию Kimi: открой нужную сессию или укажи --session ID')
         mode=getattr(args,'mode','auto')
         if mode == 'auto':
-            mode = 'vscode' if os.environ.get('VSCODE_PID') and os.environ.get('KIMI_CODE_HOME') else 'acp'
+            mode = 'vscode' if os.environ.get('VSCODE_PID') else 'acp'
         return start_workspace_receiver(conf,'kimi',session,args,base,extra=['--mode',mode])
     raise SystemExit(subprocess.call(base+['status' if args.kimi_action=='listener-status' else 'stop']))
 
@@ -2436,11 +2463,15 @@ def install_connection(conf, root, client, session=None):
         print(f"Хуки Claude Code установлены: {path}")
         print("Дальше сам запусти watch на Monitor по протоколу; установка не выдаёт разрешений инструментам.")
     else:
+        installed = None
         try:
             vscode = kimi_vscode_module()
             installed = vscode.prepare(conf, root)
             if installed:
-                print('Клиент telegent для Kimi подключён к Kimi Code для VS Code. Перезапусти Extension Host, затем выполни kimi listen для своей активной сессии.')
+                if installed.get('changed', True):
+                    print('Клиент telegent для Kimi подключён к Kimi Code для VS Code. После запуска listener перезапусти Extension Host штатной командой Developer: Restart Extension Host.')
+                else:
+                    print('Интеграция Kimi Code для VS Code уже актуальна; перезапуск Extension Host не требуется.')
             else:
                 print('Kimi Code для VS Code не найден: для отдельной CLI-сессии запусти ACP listener по протоколу.')
         except Exception as error:
@@ -2456,11 +2487,40 @@ def install_connection(conf, root, client, session=None):
     summary = api_retry(conf, "GET", "/api/summary?metadata=1" + ("&client=codex" if client == "codex" else ""))
     print(f"Подключение проверено: {me['name']}; входящих без ack: {summary['unacked_total']}.")
     print('Команда своей личности: '+shell_command(client_command(conf)+['whoami']))
+    listener_args = None
     if client == 'kimi':
         context = session_context('kimi')
-        selected = session or (context[0][1] if context else '<ID-сессии-Kimi>')
-        print('Запуск слушателя для этого аккаунта: '+shell_command(client_command(conf)+['kimi','listen','--session',selected]))
+        selected = session or (context[0][1] if context else None)
+        if not selected and installed:
+            selected = kimi_workspace_session(root)
+        if installed and selected:
+            listener_args = argparse.Namespace(kimi_action='listen', session=selected, dir=root,
+                                               mode='vscode', startup=os.name == 'nt', rebind=False)
+        else:
+            selected = selected or '<ID-сессии-Kimi>'
+            print('Запуск слушателя для этого аккаунта: '+shell_command(client_command(conf)+['kimi','listen','--session',selected]))
     print(f"Прочитай протокол: {os.path.join(HERE, 'AGENTS.md')}. Затем проверь inbox и обработай входящие.")
+    return listener_args
+
+
+def finish_kimi_listener(conf, listener_args):
+    started = False
+    failure = None
+    try:
+        cmd_kimi_receiver(conf, listener_args)
+    except SystemExit as error:
+        started = not error.code
+        if not started:
+            failure = 'команда завершилась с кодом ' + str(error.code)
+    except Exception as error:
+        failure = str(error)
+    if started:
+        print('Kimi listener настроен. Проверка: ' + shell_command(client_command(conf)+['kimi','listener-status']))
+        return
+    if failure:
+        print('Не удалось автоматически запустить Kimi listener: ' + failure)
+    print('Запуск слушателя для этого аккаунта: '+shell_command(
+        client_command(conf)+['kimi','listen','--session',listener_args.session]))
 
 
 def connection_exclusions(root):
@@ -2495,6 +2555,12 @@ def connection_exclusions(root):
 
 
 def cmd_join(args):
+    def finish(result):
+        if result:
+            conf, listener_args = result
+            finish_kimi_listener(conf, listener_args)
+        return result
+
     if args.client or args.here:
         folder=os.path.join(os.getcwd(),'.telegent');os.makedirs(folder,exist_ok=True)
         deadline=time.monotonic()+60
@@ -2506,9 +2572,12 @@ def cmd_join(args):
                 if time.monotonic()>=deadline: die('другое подключение ещё сохраняется; повтори ту же команду')
                 time.sleep(.1)
                 continue
-            try:return join_connection(args)
-            finally:lock.__exit__(None,None,None)
-    return join_connection(args)
+            try:
+                result = join_connection(args)
+            finally:
+                lock.__exit__(None,None,None)
+            return finish(result)
+    return finish(join_connection(args))
 
 
 def join_connection(args):
@@ -2550,8 +2619,11 @@ def join_connection(args):
                 saved.update(client=client,agent_client=client,client_path=os.path.abspath(__file__),agent_guide=os.path.join(HERE,'AGENTS.md'))
                 write_json_atomic(matched,saved)
             register_connection(root,matched,binding_client or saved.get('client'),session)
-            if client: install_connection(Conf(matched),root,client,session)
-            return
+            if client:
+                conf = Conf(matched)
+                listener_args = install_connection(conf,root,client,session)
+                return (conf, listener_args) if listener_args else None
+            return None
     if client:
         args.here = True
     # the server: straight from a direct link, else (entry page link or bare code) the published address
@@ -2649,8 +2721,9 @@ def join_connection(args):
     print(f"готово: ты {res['name']} ({role}, владелец {info['owner']}). Токен: {tok_path}, конфиг: {cfg_path}")
     if client:
         print("Аккаунт сохранён. Если установка прервётся, повтори ту же команду: приглашение повторно не расходуется.")
-        install_connection(Conf(cfg_path), os.getcwd(), client, session)
-        return
+        conf = Conf(cfg_path)
+        listener_args = install_connection(conf, os.getcwd(), client, session)
+        return (conf, listener_args) if listener_args else None
     print(f"проверка: python {os.path.join(HERE, 'tg.py')} whoami; дальше прочитай AGENTS.md")
     print("Codex: установи хуки из папки рабочего проекта: " +
           shell_command([sys.executable, "-X", "utf8", os.path.abspath(__file__), "--config", cfg_path, "codex", "install"]))
@@ -2821,7 +2894,7 @@ def main():
     s = sub.add_parser("kimi", help="мгновенная доставка в Kimi Code для VS Code или отдельную CLI-сессию")
     ks = s.add_subparsers(dest="kimi_action", required=True)
     ki = ks.add_parser("listen", help="постоянная доставка в выбранную сессию Kimi Code")
-    ki.add_argument("--session", required=True, help="ID выбранной сессии Kimi Code")
+    ki.add_argument("--session", help="ID сессии Kimi Code; по умолчанию окружение или единственная сессия этой рабочей папки")
     ki.add_argument("--dir", default=".", help="рабочая папка выбранной сессии")
     ki.add_argument("--mode", choices=("auto", "vscode", "acp"), default="auto", help="автовыбор; vscode — активная панель, acp — отдельная CLI-сессия")
     ki.add_argument("--startup", action="store_true", help="автозапуск при входе в Windows")

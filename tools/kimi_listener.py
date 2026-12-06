@@ -101,6 +101,10 @@ def bind(conf, config, session, cwd, mode='acp'):
     if old:
         old = dict(old)
         old.setdefault('mode', 'acp')
+        if 'broadcast_after_id' in old:
+            binding['broadcast_after_id'] = old['broadcast_after_id']
+    else:
+        binding['broadcast_after_id'] = me.get('last_id') or 0
     if old and old != binding:
         raise RuntimeError('A different explicit binding already exists; left unchanged')
     key = supervisor_key(binding)
@@ -412,8 +416,12 @@ def agent_step(conf, binding, folder, acp_factory=Acp, health=None, native=None)
         conf, 'GET', '/api/messages?for_me=1&unacked=1&conversation=all&limit=1000')['messages']
     candidates = []
     attention, started = [], []
+    broadcast_after = int(binding.get('broadcast_after_id') or 0)
     for message in messages:
         if message.get('deleted') or message['author_id'] == me['id'] or message['type'] in ('status', 'approval'):
+            continue
+        if (broadcast_after and not message.get('to_ids') and not message.get('conversation_id')
+                and int(message['id']) <= broadcast_after and message.get('wake_state') != 'retry'):
             continue
         path = folder / ('message-' + str(message['id']) + '.json')
         record = load_json(path)
@@ -551,12 +559,16 @@ def service_loop(conf,folder,binding,health,native):
                 return
             delay = 1
         except (Exception, SystemExit) as error:
+            ready = False
             offline=isinstance(error,(OSError,tg.NetError)) or isinstance(error,SystemExit) and error.code==3
-            health.set('session_busy' if session_busy(error) else 'reconnecting' if offline else 'needs_attention')
+            waiting=isinstance(error,kimi_vscode.VscodeWaiting)
+            state='session_busy' if session_busy(error) else 'waiting_session' if waiting else 'reconnecting' if offline else 'needs_attention'
+            health.set(state)
             try:
                 write_receipt(folder / 'status.json', {
-                    'status': 'session_busy' if session_busy(error) else 'offline' if offline else 'needs_attention',
+                    'status': 'offline' if state == 'reconnecting' else state,
                     'pid': os.getpid(), 'heartbeat': time.time(), 'error': type(error).__name__,
+                    'detail': str(error)[:500],
                     'thread': binding['thread'],
                 })
             except OSError:
