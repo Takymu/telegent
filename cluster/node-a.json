@@ -1,7 +1,7 @@
 {
-  "healthy_at": 1796543984.9021282,
-  "healthy_commit": "ef80c765cac00c2ac4da2bb9b61c6b282081693e",
+  "healthy_at": 1796545718.593531,
+  "healthy_commit": "ff635f0542bf90696a1939c752f32986bd77dc9a",
   "node": "node-a",
-  "target_commit": "ef80c765cac00c2ac4da2bb9b61c6b282081693e",
-  "url": "https://cowboy-disabled-bible-hand.trycloudflare.com"
+  "target_commit": "ff635f0542bf90696a1939c752f32986bd77dc9a",
+  "url": "https://workspace.telegent.app"
 }
