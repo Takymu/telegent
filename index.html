@@ -22,15 +22,18 @@ p { color: var(--muted); margin: 0; }
   <p><a href="legal/">Документы Telegent</a></p>
 </main>
 <script>
-// Permanent entry point. Keep the remembered login while moving to the stable domain.
+// Permanent entry point. The phone publishes the tunnel's current address to url.txt whenever it changes;
+// this page sends you there. A link with #token=... logs you in and is remembered in this browser.
 (async () => {
   const s = document.getElementById("s");
-  const target = "https://workspace.telegent.app/";
   const project = location.pathname.split("/")[1];
+  const repo = "Takymu/" + encodeURIComponent(project);
+  // Project sites share localStorage. Only the permanent launcher uses the original login key.
   const tokenKey = project === "telegent" ? "tg_launch_token" : "tg_launch_token_" + project;
+  // #logout: forget the remembered login, then go to the server's login page
   const out = location.hash === "#logout";
   const m = location.hash.match(/token=(tg[ts]_[0-9a-f]+)/);
-  const inv = location.hash.match(/invite=(tgi_[0-9a-f]+)/);
+  const inv = location.hash.match(/invite=(tgi_[0-9a-f]+)/);   // invite links pass through to the server
   let tok = m ? m[1] : null;
   try {
     if (out) localStorage.removeItem(tokenKey);
@@ -38,8 +41,55 @@ p { color: var(--muted); margin: 0; }
     else tok = localStorage.getItem(tokenKey);
   } catch (e) {}
   if (m || out || inv) history.replaceState(null, "", location.pathname);
-  s.textContent = "Перехожу на " + target + " …";
-  location.replace(target + (inv ? "#invite=" + inv[1] : tok ? "#token=" + tok : ""));
+  try {
+    const candidates = [];
+    let why = "";
+    const valid = u => /^https:\/\/[a-z0-9.-]+$/i.test(u);
+    try {
+      const response = await fetch("cluster/index.json", {cache: "no-store", credentials: "omit"});
+      if (response.ok) {
+        const index = await response.json();
+        for (const path of Array.isArray(index.nodes) ? index.nodes : []) {
+          if (typeof path !== "string" || !/^cluster\/[A-Za-z0-9._-]+\.json$/.test(path)) continue;
+          try {
+            const r = await fetch(path, {cache: "no-store", credentials: "omit"});
+            if (!r.ok) continue;
+            const manifest = await r.json(), u = typeof manifest.url === "string" ? manifest.url.replace(/\/$/, "") : "";
+            if (valid(u) && !candidates.includes(u)) candidates.push(u);
+          } catch (e) { why = e.message; }
+        }
+      }
+    } catch (e) { why = e.message; }
+    // The single-node publication remains a fallback for older deployments.
+    const sources = [
+      ["https://api.github.com/repos/" + repo + "/contents/url.txt?ref=gh-pages", {headers: {"Accept": "application/vnd.github.raw"}}],
+      ["https://raw.githubusercontent.com/" + repo + "/gh-pages/url.txt?t=" + Date.now(), {cache: "no-store"}],
+    ];
+    for (const [src, opts] of sources) {
+      try {
+        const r = await fetch(src, opts);
+        if (!r.ok) { why = "HTTP " + r.status; continue; }
+        const u = (await r.text()).trim().replace(/\/$/, "");
+        if (valid(u) && !candidates.includes(u)) candidates.push(u);
+      } catch (e) { why = e.message; }
+    }
+    for (const url of candidates) {
+      try {
+        const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 7000);
+        const response = await fetch(url + "/api/info", {cache: "no-store", credentials: "omit", signal: controller.signal});
+        clearTimeout(timer);
+        if (!response.ok) continue;
+        const info = await response.json();
+        if (!info.version || !Array.isArray(info.types)) continue;
+        s.textContent = "Перехожу на " + url + " …";
+        location.replace(url + "/" + (inv ? "#invite=" + inv[1] : tok ? "#token=" + tok : ""));
+        return;
+      } catch (e) { why = e.message; }
+    }
+    throw new Error(why || "нет доступных узлов");
+  } catch (e) {
+    s.textContent = "Не удалось найти доступный сервер (" + e.message + "). Обнови страницу через минуту.";
+  }
 })();
 </script>
 </body>
