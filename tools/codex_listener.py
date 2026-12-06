@@ -190,7 +190,8 @@ def service(conf):
 
 
 def service_loop(conf,folder,binding,health):
-    sources=[Path(tg.__file__),Path(__file__),Path(bridge.__file__),Path(ipc.__file__)]
+    sources=[Path(tg.__file__),Path(__file__),Path(bridge.__file__),Path(ipc.__file__),
+             Path(ipc.codex_app_server.__file__)]
     stamp=lambda:tuple((path.stat().st_mtime_ns,path.stat().st_size) for path in sources)
     initial=stamp()
     delay=1

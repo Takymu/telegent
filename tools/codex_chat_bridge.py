@@ -277,7 +277,7 @@ def step(conf, config, session, transcript, folder, deliver=ipc.deliver):
                 held = True
                 continue
             try:
-                receipt = deliver({'thread': session, 'cwd': str(Path.cwd())},
+                receipt = deliver({'thread': session, 'cwd': str(Path.cwd()), 'config': str(config)},
                                   notice(message, config, session), record['id'], dispatch_path)
             except (ipc.RpcError, OSError, subprocess.TimeoutExpired):
                 held = True
@@ -337,8 +337,8 @@ def main():
     with session_lock(session):
         while not (folder/'stop').exists():
             try:
-                # Do not advertise a listening agent while its VS Code session is unavailable.
-                ipc.check_owner({'thread': session})
+                # Do not advertise a listening agent while its bound session is unavailable.
+                ipc.check_owner({'thread': session, 'cwd': str(Path.cwd()), 'config': str(config)})
                 step(conf, config, session, transcript, folder)
             except (tg.NetError, OSError, ipc.RpcError, subprocess.TimeoutExpired):
                 ipc.write_receipt(folder/'status.json', {'status': 'offline', 'pid': os.getpid(), 'heartbeat': time.time()})

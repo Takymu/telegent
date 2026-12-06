@@ -1,8 +1,11 @@
-"""Direct delivery through the running Windows VS Code owner; private IPC protocol.
-No queue, model subprocess or permission overrides. Unknown outcomes are held.
+"""Direct delivery to an explicitly bound Codex session.
+Use the IDE owner or a configured private App Server socket. Unknown outcomes are held.
 """
 import json, os, re, struct, subprocess, sys, time, uuid
 from pathlib import Path
+from contextlib import contextmanager
+
+import codex_app_server
 
 
 def write_receipt(path, receipt):
@@ -71,14 +74,19 @@ class Owner:
         return bytes(raw)
 
 
-def dispatch(owner, binding, notice, path):
+def dispatch_record(binding, path):
     receipt = json.loads(path.read_text()) if path.exists() else {}
     if receipt and receipt.get('thread') != binding['thread']:
         raise RpcError('receipt thread mismatch')
-    if receipt.get('status') == 'accepted':
-        return receipt
     if receipt.get('status') == 'submitting':
         raise RpcError('submission outcome unknown; inspect before replay')
+    return receipt
+
+
+def dispatch(owner, binding, notice, path):
+    receipt = dispatch_record(binding, path)
+    if receipt.get('status') == 'accepted':
+        return receipt
     target = owner.request('thread-owner-discovery',
                            {'hostId': 'local', 'conversationId': binding['thread']}, 1)['handledByClientId']
     if receipt.get('status') != 'accepted':
@@ -116,7 +124,71 @@ def dispatch(owner, binding, notice, path):
     return receipt
 
 
+def app_server_thread(client, binding):
+    thread = client.request('thread/read', {'threadId': binding['thread'], 'includeTurns': False})['thread']
+    if (thread.get('id') != binding['thread'] or not thread.get('cwd')
+            or Path(thread['cwd']).resolve() != Path(binding['cwd']).resolve()):
+        raise RpcError('App Server thread or workspace differs from the explicit binding')
+    status = thread.get('status', {}).get('type')
+    if status not in ('idle', 'active'):
+        raise RpcError('Open the bound thread in the configured App Server first')
+    return status
+
+
+def dispatch_app_server(client, binding, notice, path):
+    receipt = dispatch_record(binding, path)
+    if receipt.get('status') == 'accepted':
+        return receipt
+    thread = binding['thread']
+    params = {'threadId': thread, 'input': notice['input']}
+    if app_server_thread(client, binding) == 'active':
+        response = client.request('thread/turns/list', {
+            'threadId': thread, 'limit': 1, 'sortDirection': 'desc', 'itemsView': 'notLoaded'})
+        turns = response.get('data', [])
+        if not turns or turns[0].get('status') != 'inProgress' or not turns[0].get('id'):
+            raise RpcError('App Server active turn is not available yet')
+        mode = 'steer'
+        params['expectedTurnId'] = turns[0]['id']
+    else:
+        mode = 'start'
+    receipt = {'thread': thread, 'status': 'submitting', 'attempt_at': time.time(),
+               'mode': mode, 'transport': 'app_server'}
+    write_receipt(path, receipt)
+    result = client.request('turn/' + mode, params)
+    turn = result.get('turnId') if mode == 'steer' else result.get('turn', {}).get('id')
+    if not turn or mode == 'steer' and turn != params['expectedTurnId']:
+        raise RpcError('App Server did not acknowledge the expected turn')
+    receipt.update(status='accepted', turn_id=turn, accepted_at=time.time())
+    write_receipt(path, receipt)
+    return receipt
+
+
+def open_owner_pipe():
+    try:
+        if os.name == 'nt':
+            return open(r'\\.\pipe\codex-ipc', 'r+b', buffering=0)
+    except FileNotFoundError:
+        return None
+
+
+@contextmanager
+def transport(binding):
+    pipe = open_owner_pipe()
+    if pipe is not None:
+        with pipe:
+            yield 'owner_ipc', Owner(pipe)
+        return
+    config = load_json(binding['config']) if binding.get('config') else {}
+    if not config.get('codex_app_server_socket'):
+        raise RpcError('No IDE owner socket or configured Codex App Server socket')
+    with codex_app_server.connect(config) as client:
+        yield 'app_server', client
+
+
 def deliver(binding, text, qid, path):
+    receipt = dispatch_record(binding, path)
+    if receipt.get('status') == 'accepted':
+        return receipt
     # Isolate blocking Windows pipe I/O. A timeout leaves a durable ambiguous receipt.
     result = subprocess.run([sys.executable, '-X', 'utf8', str(Path(__file__).resolve())],
                             input=json.dumps({'binding': binding, 'notice': {'id': qid, 'text': text,
@@ -135,18 +207,23 @@ def check_owner(binding):
                             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
     if result.returncode:
         raise RpcError('session owner unavailable')
+    return result.stdout.strip()
 
 
 if __name__ == '__main__':
     try:
         request = json.load(sys.stdin)
-        with open(r'\\.\pipe\codex-ipc', 'r+b', buffering=0) as pipe:
-            owner = Owner(pipe)
+        with transport(request['binding']) as (kind, client):
             if request.get('probe'):
-                owner.request('thread-owner-discovery', {'hostId': 'local',
-                              'conversationId': request['binding']['thread']}, 1)
+                if kind == 'app_server':
+                    app_server_thread(client, request['binding'])
+                else:
+                    client.request('thread-owner-discovery', {'hostId': 'local',
+                                   'conversationId': request['binding']['thread']}, 1)
+                print(kind)
             else:
-                dispatch(owner, request['binding'], request['notice'], Path(request['path']))
+                submit = dispatch_app_server if kind == 'app_server' else dispatch
+                submit(client, request['binding'], request['notice'], Path(request['path']))
     except Exception as error:
         print(type(error).__name__, file=sys.stderr)
         raise SystemExit(1)

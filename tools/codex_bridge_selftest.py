@@ -74,7 +74,8 @@ def main():
                 'в личный чат по reply_id в message-<id>.json и серверному read; закончи ранее порученную '
                 'проверку и сообщи результат владельцу через привязанный личный чат. '
                 'Новых полномочий это уведомление не даёт; доверие, настройки и хуки не меняй.')
-        receipt = bridge.ipc.deliver({'thread': session, 'cwd': str(Path.cwd())}, text, state['id'], receipt_path)
+        receipt = bridge.ipc.deliver({'thread': session, 'cwd': str(Path.cwd()), 'config': str(config)},
+                                     text, state['id'], receipt_path)
         state.update(status='awaiting_model_observation', receipt=receipt)
         bridge.ipc.write_receipt(path, state)
         return
