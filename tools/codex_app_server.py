@@ -113,12 +113,32 @@ class Client:
             return message['result']
 
 
+def registered_vscode_cli(root):
+    try:
+        extensions = json.loads((Path(root)/'extensions.json').read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        return None
+    matches = []
+    for extension in extensions if isinstance(extensions, list) else ():
+        if not isinstance(extension, dict) or not isinstance(extension.get('identifier'), dict):
+            continue
+        if extension['identifier'].get('id') != 'openai.chatgpt':
+            continue
+        name = extension.get('relativeLocation')
+        if isinstance(name, str) and name.lower().startswith('openai.chatgpt-') and Path(name).name == name:
+            path = Path(root)/name/'bin/windows-x86_64/codex.exe'
+            if path.is_file():
+                matches.append(str(path))
+    return matches[0] if len(matches) == 1 else None
+
+
 @contextlib.contextmanager
 def connect(config):
     socket_path = Path(config.get('codex_app_server_socket') or '').expanduser()
     if not socket_path.is_absolute() or socket_path.anchor.startswith('\\\\') or not socket_path.exists():
         raise AppServerError('Configure an existing private local Codex App Server socket')
-    cli = config.get('codex_app_server_cli')
+    root = config.get('codex_vscode_extensions_dir')
+    cli = (registered_vscode_cli(root) if root else None) or config.get('codex_app_server_cli')
     if not cli or not Path(cli).is_absolute() or not Path(cli).is_file():
         raise AppServerError('Configure the absolute path to the native Codex CLI')
     if os.name == 'nt' and Path(cli).suffix.lower() != '.exe':

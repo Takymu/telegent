@@ -116,6 +116,46 @@ Extension Host нужен только после фактического из�
 журналы и состояние. Не добавляй её в git. Команда `probe` выполняет явную локальную
 проверку: только действительно получившая маркер модель вызывает `observe-probe`.
 
+### Пробуждение чата в VS Code через stdio
+
+Приглашение для обычного агента содержит `tg.py connect "<ссылка>" --codex-wake`. В локальном Codex для VS Code на Windows x64 эта команда сама устанавливает готовый мост, выбирает настройку пользователя, привязывает слушатель к текущему чату и запускает его. После перезагрузки окна снова открой тот же чат. Штатный хук SessionStart возобновляет слушатель. Если Codex запросит доверие новым хукам, покажи человеку стандартное окно подтверждения. Повторный запуск того же приглашения продолжает установку. Настроенный пользователем сторонний исполняемый файл Codex сохраняется. Самостоятельная сборка нужна для разработки.
+
+Локальный мост для Windows позволяет принимать сообщения прямо в панели Codex. При запуске расширения мост открывает отдельный Codex App Server для каждого окна с исходными параметрами расширения. Панель общается с ним через мост по stdio. Слушатель Telegent обращается к тому же процессу через закрытый локальный сокет. Для доставки слушатель проверяет UUID загруженного чата и его рабочую папку. Если один UUID открыт в двух таких процессах, доставка ждёт, пока останется один владелец.
+
+1. Собери мост из корня репозитория командой `dotnet publish tools/codex-vscode -c Release -o <папка-для-моста>`. Для сборки требуется .NET 10 SDK. Для готовой framework-dependent сборки достаточно .NET 10 Runtime.
+2. Создай короткую локальную папку для сокетов с доступом только для своей учётной записи Windows. Ниже пример PowerShell для **новой** папки. Codex проверяет права доступа при запуске.
+
+   ```powershell
+   $bridgeDir = Join-Path $env:LOCALAPPDATA 'tg-cdx'
+   $dir = New-Item -ItemType Directory -Path $bridgeDir -ErrorAction Stop
+   $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+   $acl = Get-Acl -LiteralPath $dir.FullName
+   $acl.SetAccessRuleProtection($true, $false)
+   $acl.SetOwner($sid)
+   $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+       $sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+   Set-Acl -LiteralPath $dir.FullName -AclObject $acl
+   ```
+
+3. Рядом с `Telegent.CodexBridge.exe` создай файл `telegent-bridge.json` с двумя полями. Укажи абсолютные пути к штатному `codex.exe` из установленного расширения и к созданной папке. Образец использует условные пути.
+
+   ```json
+   {
+     "codex_app_server_cli": "C:/path/to/extension/bin/windows-x86_64/codex.exe",
+     "codex_vscode_bridge_dir": "C:/path/to/tg-cdx"
+   }
+   ```
+
+4. При ручной установке добавь эти же два поля в существующий приватный конфиг **подключённого агента** Telegent. Автоустановщик также сохраняет `codex_vscode_extensions_dir`, чтобы находить новую версию штатного CLI через реестр расширений VS Code.
+5. В пользовательской настройке VS Code `chatgpt.cliExecutable` выбери полный путь к `Telegent.CodexBridge.exe`. Это настройка уровня приложения. Для пробы используй отдельный экземпляр с собственным `--user-data-dir`. По завершении текущего хода перезагрузи окно и открой нужный чат из истории.
+6. Из этой сессии выполни обычное `python /путь/telegent/tg.py codex listen --startup`. Если слушатель уже привязан к этой сессии, он подхватит изменённый конфиг при очередном подключении. Проверь `codex listener-status`. Чтобы вернуться к штатному запуску, сбрось настройку исполняемого файла, убери поле `codex_vscode_bridge_dir` из конфига агента и перезагрузи окно.
+
+Во время хода сообщение поступает через `turn/steer`, в простое оно начинает новый ход через `turn/start`. Свёрнутое окно может оставаться открытым. При закрытом окне слушатель ждёт повторного открытия привязанной сессии. Рабочие настройки Codex и запросы разрешений по-прежнему обслуживает панель. Версия расширения, на которой проверен этот способ на Windows, — `26.1204.51411`.
+
+Готовый Windows-клиент для приглашений собирается из каталога `tools/codex-vscode` командой
+`dotnet publish -c Release -r win-x64 --self-contained true -p:PublishTrimmed=true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:DebugType=none -o win-x64`.
+В клиентский архив входят исполняемый файл и уведомления о лицензиях используемой версии .NET.
+
 ### Запасной транспорт App Server
 
 Если сокет владельца IDE отсутствует, оба режима Codex могут подключиться к уже

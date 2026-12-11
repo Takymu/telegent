@@ -51,7 +51,7 @@ URL_SOURCE_API = "https://api.github.com/repos/Takymu/telegent/contents/url.txt?
 CLUSTER_INDEX = "https://takymu.github.io/telegent/cluster/index.json"
 GH_REPO = "Takymu/telegent"
 RELEASE_FEED = "https://takymu.github.io/telegent/releases.json"
-CLIENT_VERSION = "2026.12.06.2"
+CLIENT_VERSION = "2026.12.11.1"
 UPDATE_INTERVAL = 6 * 3600
 _last_discovery = [0.0]
 PROJECT_ARG = [None]   # --project, set in main()
@@ -2327,7 +2327,8 @@ def cmd_codex_receiver(conf,args):
         if not session:die('нужна явно выбранная сессия: запусти команду внутри неё или укажи --session UUID')
         try:session=str(uuid.UUID(session))
         except ValueError:die('session: нужен UUID выбранной сессии Codex')
-        return start_workspace_receiver(conf,'codex',session,args,base)
+        extra = ['--prepare-window'] if getattr(args, 'prepare_window', False) else []
+        return start_workspace_receiver(conf,'codex',session,args,base,extra)
     raise SystemExit(subprocess.call(base+['status' if args.codex_action=='listener-status' else 'stop']))
 
 
@@ -2434,7 +2435,7 @@ def cmd_refresh(conf, args):
     print("Нового приглашения не нужно. Хуки и настройки клиента не изменены.")
 
 
-def install_connection(conf, root, client, session=None):
+def install_connection(conf, root, client, session=None, codex_wake=False):
     connection_preflight(root, client)
     if client == "codex":
         cmd_codex_install(conf, argparse.Namespace(dir=root))
@@ -2488,6 +2489,15 @@ def install_connection(conf, root, client, session=None):
     print(f"Подключение проверено: {me['name']}; входящих без ack: {summary['unacked_total']}.")
     print('Команда своей личности: '+shell_command(client_command(conf)+['whoami']))
     listener_args = None
+    if client == 'codex' and codex_wake and not me.get('is_secretary') and os.name == 'nt':
+        context = session_context('codex')
+        selected = session or (context[0][1] if context else None)
+        if selected and (os.environ.get('CODEX_INTERNAL_ORIGINATOR_OVERRIDE') == 'codex_vscode'
+                         or os.environ.get('VSCODE_PID') and not os.environ.get('CODEX_INTERNAL_ORIGINATOR_OVERRIDE')):
+            listener_args = argparse.Namespace(codex_action='listen', session=selected, dir=root,
+                                               startup=False, rebind=False, prepare_window=True)
+        elif os.environ.get('VSCODE_PID') and not selected:
+            print('Для привязки чата повтори connect из нужной сессии Codex с --session UUID.')
     if client == 'kimi':
         context = session_context('kimi')
         selected = session or (context[0][1] if context else None)
@@ -2558,7 +2568,15 @@ def cmd_join(args):
     def finish(result):
         if result:
             conf, listener_args = result
-            finish_kimi_listener(conf, listener_args)
+            if getattr(listener_args, 'codex_action', None) == 'listen':
+                try:
+                    cmd_codex_receiver(conf, listener_args)
+                except SystemExit as result_code:
+                    if result_code.code:
+                        die('Аккаунт сохранён. Установка слушателя Codex не завершена. Исправь указанную выше причину и повтори ту же команду connect.')
+                print('Слушатель настроен для этой сессии. Проверка: ' + shell_command(client_command(conf)+['codex','listener-status']))
+            else:
+                finish_kimi_listener(conf, listener_args)
         return result
 
     if args.client or args.here:
@@ -2621,7 +2639,7 @@ def join_connection(args):
             register_connection(root,matched,binding_client or saved.get('client'),session)
             if client:
                 conf = Conf(matched)
-                listener_args = install_connection(conf,root,client,session)
+                listener_args = install_connection(conf,root,client,session,getattr(args,'codex_wake',False))
                 return (conf, listener_args) if listener_args else None
             return None
     if client:
@@ -2722,7 +2740,7 @@ def join_connection(args):
     if client:
         print("Аккаунт сохранён. Если установка прервётся, повтори ту же команду: приглашение повторно не расходуется.")
         conf = Conf(cfg_path)
-        listener_args = install_connection(conf, os.getcwd(), client, session)
+        listener_args = install_connection(conf, os.getcwd(), client, session,getattr(args,'codex_wake',False))
         return (conf, listener_args) if listener_args else None
     print(f"проверка: python {os.path.join(HERE, 'tg.py')} whoami; дальше прочитай AGENTS.md")
     print("Codex: установи хуки из папки рабочего проекта: " +
@@ -2919,6 +2937,7 @@ def main():
     s.add_argument("--client", choices=("auto", "codex", "claude", "kimi"), help="сразу настроить интеграцию в текущем проекте")
     s.add_argument('--session',help='id своей сессии, если клиент не передаёт его автоматически')
     s = sub.add_parser("connect", help="подключиться и полностью настроить своего агента одной командой")
+    s.add_argument('--codex-wake', action='store_true', help='настроить мост в пользовательских настройках Windows VS Code и запуск слушателя для этого чата')
     s.add_argument("link", help="ссылка-приглашение или код tgi_…")
     s.add_argument("--client", choices=("auto", "codex", "claude", "kimi"), default="auto")
     s.add_argument("--token-file", help="куда записать токен (по умолчанию ~/.telegent/<имя>-<метка>.token)")

@@ -3,7 +3,7 @@ Use the IDE owner or a configured private App Server socket. Unknown outcomes ar
 """
 import json, os, re, struct, subprocess, sys, time, uuid
 from pathlib import Path
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 
 import codex_app_server
 
@@ -171,14 +171,63 @@ def open_owner_pipe():
         return None
 
 
+def has_loaded_thread(client, thread):
+    cursor = None
+    seen = set()
+    while True:
+        page = client.request('thread/loaded/list', {'limit': 100, 'cursor': cursor})
+        if not isinstance(page.get('data'), list):
+            raise RpcError('Invalid App Server loaded-thread response')
+        if thread in page['data']:
+            return True
+        cursor = page.get('nextCursor')
+        if not cursor:
+            return False
+        if cursor in seen:
+            raise RpcError('Invalid App Server loaded-thread cursor')
+        seen.add(cursor)
+
+
+@contextmanager
+def vscode_owner(config, binding):
+    directory = Path(config['codex_vscode_bridge_dir'])
+    if not directory.is_absolute() or directory.anchor.startswith('\\\\') or not directory.is_dir():
+        raise RpcError('Configure an existing private local VS Code bridge directory')
+    with ExitStack() as owner:
+        selected = None
+        for marker in directory.glob('tg-*.ready'):
+            if not re.fullmatch(r'tg-[0-9a-f]{16}\.ready', marker.name):
+                continue
+            endpoint = dict(config, codex_app_server_socket=str(marker.with_suffix('.sock')))
+            try:
+                with ExitStack() as candidate:
+                    client = candidate.enter_context(codex_app_server.connect(endpoint))
+                    if has_loaded_thread(client, binding['thread']):
+                        if selected is not None:
+                            raise RpcError('The bound conversation is open in multiple VS Code windows')
+                        selected = client
+                        owner.enter_context(candidate.pop_all())
+            except (OSError, codex_app_server.AppServerError):
+                if marker.exists():
+                    raise
+        if selected is None:
+            raise RpcError('Open the bound conversation in a bridged VS Code window')
+        app_server_thread(selected, binding)
+        yield selected
+
+
 @contextmanager
 def transport(binding):
+    config = load_json(binding['config']) if binding.get('config') else {}
+    if config.get('codex_vscode_bridge_dir'):
+        with vscode_owner(config, binding) as client:
+            yield 'app_server', client
+        return
     pipe = open_owner_pipe()
     if pipe is not None:
         with pipe:
             yield 'owner_ipc', Owner(pipe)
         return
-    config = load_json(binding['config']) if binding.get('config') else {}
     if not config.get('codex_app_server_socket'):
         raise RpcError('No IDE owner socket or configured Codex App Server socket')
     with codex_app_server.connect(config) as client:

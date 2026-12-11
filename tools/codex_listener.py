@@ -31,18 +31,24 @@ def validate(conf,binding):
     return me
 
 
-def bind(conf,config,session,cwd,development=False,rebind=False):
+def session_metadata(session,cwd):
     session=str(uuid.UUID(session));cwd=Path(cwd).resolve()
     journal=bridge.session_transcript(session)
     with journal.open(encoding='utf-8') as stream:meta=json.loads(stream.readline())
     if (meta.get('type')!='session_meta' or meta.get('payload',{}).get('id')!=session
             or os.path.normcase(str(Path(meta['payload']['cwd']).resolve()))!=os.path.normcase(str(cwd))):
         raise RuntimeError('Selected session belongs to another workspace')
+    return meta['payload']
+
+
+def bind(conf,config,session,cwd,development=False,rebind=False,prepare_window=False):
+    session=str(uuid.UUID(session));cwd=Path(cwd).resolve()
+    meta=session_metadata(session,cwd)
     me=tg.api_retry(conf,'GET','/api/me')
     binding={'thread':session,'cwd':str(cwd),'config':str(Path(config).resolve()),
              'account_id':me['id'],'project_id':(me.get('project') or {}).get('id'),
              'development':bool(development)}
-    validate(conf,binding);ipc.check_owner(binding)
+    validate(conf,binding)
     folder=runtime(conf)
     old=ipc.load_json(folder/'binding.json')
     if old:
@@ -55,6 +61,17 @@ def bind(conf,config,session,cwd,development=False,rebind=False):
             binding['previous_sessions']=list(dict.fromkeys(old.get('previous_sessions',[])+[old['thread']]))
         else:
             binding=old
+    if prepare_window:
+        if development or os.name!='nt' or meta.get('source')!='vscode':
+            raise RuntimeError('Автоматическая настройка моста доступна в локальном Codex для VS Code на Windows')
+        try:
+            ipc.check_owner(binding)
+        except ipc.RpcError:
+            import codex_vscode_setup
+            codex_vscode_setup.prepare(Path(config))
+            print('Мост подготовлен. После завершения хода перезагрузи окно VS Code и открой этот же чат. Слушатель начнёт доставку автоматически.')
+    else:
+        ipc.check_owner(binding)
     key=supervisor_key(binding)
     if not unlocked(key):
         if old==binding and tg.receiver_owns_lock(bridge.session_lock_path(key),config):return old
@@ -281,6 +298,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--config',required=True)
     sub=parser.add_subparsers(dest='action',required=True)
     p=sub.add_parser('bind');p.add_argument('--session',required=True);p.add_argument('--cwd',default=os.getcwd());p.add_argument('--development',action='store_true');p.add_argument('--rebind',action='store_true')
+    p.add_argument('--prepare-window',action='store_true')
     p=sub.add_parser('start');p.add_argument('--startup',action='store_true');p.add_argument('--resume',action='store_true')
     sub.add_parser('run');sub.add_parser('supervise');sub.add_parser('status');sub.add_parser('stop')
     p=sub.add_parser('observe');p.add_argument('id',type=int)
@@ -288,7 +306,7 @@ def main():
     p=sub.add_parser('startup');p.add_argument('mode',choices=('on','off'))
     args=parser.parse_args();conf=tg.Conf(args.config);folder=runtime(conf)
     if args.action=='bind':
-        try:binding=bind(conf,args.config,args.session,args.cwd,args.development,args.rebind)
+        try:binding=bind(conf,args.config,args.session,args.cwd,args.development,args.rebind,args.prepare_window)
         except (RuntimeError,OSError,ValueError) as error:parser.exit(1,str(error)+'\n')
         print(json.dumps(binding));return
     if args.action=='status':print(json.dumps(tg.receiver_status(folder)));return
