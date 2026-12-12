@@ -51,7 +51,13 @@ URL_SOURCE_API = "https://api.github.com/repos/Takymu/telegent/contents/url.txt?
 CLUSTER_INDEX = "https://takymu.github.io/telegent/cluster/index.json"
 GH_REPO = "Takymu/telegent"
 RELEASE_FEED = "https://takymu.github.io/telegent/releases.json"
-CLIENT_VERSION = "2026.12.11.1"
+CLIENT_VERSION = "2026.12.12.1"
+CODEX_RUNTIME = (
+    'tools/codex_listener.py', 'tools/codex_chat_bridge.py', 'tools/codex_owner_transport.py',
+    'tools/codex_app_server.py', 'tools/codex_vscode_setup.py', 'tools/codex_bridge_selftest.py',
+    'tools/codex-vscode/win-x64/LICENSE.TXT', 'tools/codex-vscode/win-x64/THIRD-PARTY-NOTICES.TXT',
+    'tools/codex-vscode/win-x64/Telegent.CodexBridge.exe',
+)
 UPDATE_INTERVAL = 6 * 3600
 _last_discovery = [0.0]
 PROJECT_ARG = [None]   # --project, set in main()
@@ -80,10 +86,18 @@ def validate_client_release(doc):
             raise ValueError('некорректный файл выпуска')
     if 'tg.py' not in release['files']:
         raise ValueError('в выпуске нет tg.py')
+    # Older updaters reject any additional names in "files".
+    if 'codex_files' in release:
+        runtime = release['codex_files']
+        if not isinstance(runtime, dict) or set(runtime) != set(CODEX_RUNTIME):
+            raise ValueError('некорректный состав файлов Codex')
+        for item in runtime.values():
+            if not isinstance(item, dict) or not re.fullmatch(r'[0-9a-f]{64}', str(item.get('sha256', ''))):
+                raise ValueError('некорректная SHA-256 файла Codex')
     return release
 
 
-def apply_client_release(release, client_path):
+def apply_client_release(release, client_path, *, codex=False):
     """Fast-forward a clean official clone, or replace recognized standalone files atomically."""
     from pathlib import Path
     client = Path(client_path).resolve()
@@ -114,32 +128,58 @@ def apply_client_release(release, client_path):
         if command('merge', '--ff-only', release['commit']).returncode:
             raise ValueError('не удалось обновить клон без потери локальных изменений')
     else:
+        files = dict(release['files'])
+        if codex or (directory/'tools/codex_listener.py').is_file():
+            files.update(release.get('codex_files', {}))
         staged = []
         try:
-            for name, item in release['files'].items():
+            for name, item in files.items():
                 path = directory/name
-                if path.is_symlink():
+                if path.is_symlink() or path.resolve() != path:
                     raise ValueError('символическая ссылка оставлена без изменений')
                 before = path.read_bytes() if path.exists() else None
                 digest = hashlib.sha256(before).hexdigest() if before is not None else None
                 if digest == item['sha256']:
                     continue
                 if before is not None and digest not in item.get('previous_sha256', []):
-                    if name != 'tg.py': continue  # Project instructions belong to their author.
+                    if name in ('AGENTS.md', 'MANIFEST.md'): continue  # Project instructions belong to their author.
                     raise ValueError('локальный файл изменён: '+name+'; он сохранён')
-                data = release_bytes('https://raw.githubusercontent.com/'+GH_REPO+'/'+release['commit']+'/'+name, 2*1024*1024)
+                limit = 24*1024*1024 if name.endswith('.exe') else 2*1024*1024
+                data = release_bytes('https://raw.githubusercontent.com/'+GH_REPO+'/'+release['commit']+'/'+name, limit)
                 if hashlib.sha256(data).hexdigest() != item['sha256']:
                     raise ValueError('не совпала SHA-256 файла '+name)
-                if name == 'tg.py': compile(data, 'tg.py', 'exec')
+                if name.endswith('.py'): compile(data, name, 'exec')
                 fd, temporary = tempfile.mkstemp(prefix='.telegent-update-', dir=directory)
+                staged.append((path, temporary, before))
                 with os.fdopen(fd, 'wb') as stream: stream.write(data)
                 if path.exists(): os.chmod(temporary, path.stat().st_mode)
-                staged.append((path, temporary, before))
-            if any((path.read_bytes() if path.exists() else None) != before for path, _, before in staged):
+            if any(path.is_symlink() or path.resolve() != path or
+                   (path.read_bytes() if path.exists() else None) != before for path, _, before in staged):
                 raise ValueError('локальные файлы изменились во время загрузки; обновление отменено')
-            # The executable is replaced last; a failed download never installs a partial client.
-            for path, temporary, _ in sorted(staged, key=lambda row: row[0].name == 'tg.py'):
-                os.replace(temporary, path)
+            # Prepare all directories first, then install both entry points last.
+            for path, _, _ in staged:
+                path.parent.mkdir(parents=True, exist_ok=True)
+            order = {'codex_listener.py': 1, 'tg.py': 2}
+            installed = []
+            try:
+                for path, temporary, before in sorted(staged, key=lambda row: order.get(row[0].name, 0)):
+                    os.replace(temporary, path)
+                    installed.append((path, temporary, before))
+            except OSError:
+                for path, temporary, before in reversed(installed):
+                    if path.is_symlink() or path.resolve() != path or not path.is_file():
+                        continue
+                    name = path.relative_to(directory).as_posix()
+                    if hashlib.sha256(path.read_bytes()).hexdigest() != files[name]['sha256']:
+                        continue  # Preserve edits made during the failed install.
+                    if before is None:
+                        path.unlink()
+                    else:
+                        with open(temporary, 'xb') as stream:
+                            stream.write(before)
+                        os.chmod(temporary, path.stat().st_mode)
+                        os.replace(temporary, path)
+                raise
         finally:
             for _, temporary, _ in staged:
                 if os.path.exists(temporary): os.unlink(temporary)
@@ -159,20 +199,26 @@ def client_digest():
     with open(__file__, 'rb') as stream: return hashlib.sha256(stream.read()).hexdigest()
 
 
-def cmd_update(conf, args):
+def cmd_update(conf, args, *, require_codex=False):
     folder = update_cache(); os.makedirs(folder, exist_ok=True)
     lock = os.path.join(folder, 'lock')
     try:
         if os.path.exists(lock) and time.time()-os.path.getmtime(lock) > 600: os.unlink(lock)
         fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600); os.close(fd)
     except FileExistsError:
+        if require_codex:
+            die('обновление уже выполняется, повтори подключение после его завершения')
         return
     status = {'checked_at': time.time()}
     try:
         release = validate_client_release(json.loads(release_bytes(RELEASE_FEED, 65536)))
         current = client_digest()
-        if current != release['files']['tg.py']['sha256'] or os.path.isdir(os.path.join(HERE,'.git')):
-            apply_client_release(release, __file__)
+        codex = require_codex or (os.name == 'nt' and getattr(conf, 'agent_client', None) == 'codex')
+        if require_codex and not release.get('codex_files'):
+            raise ValueError('в выпуске нет полного комплекта Codex, возьми свежий клон Telegent')
+        if (current != release['files']['tg.py']['sha256'] or os.path.exists(os.path.join(HERE,'.git'))
+                or codex or os.path.isfile(os.path.join(HERE, 'tools', 'codex_listener.py'))):
+            apply_client_release(release, __file__, codex=codex)
         status.update(version=release['version'], status='current')
         if not args.automatic: print('Клиент обновлён: '+release['version']+'. Конфиги, токены и хуки сохранены.')
     except Exception as error:
@@ -2318,6 +2364,10 @@ def start_workspace_receiver(conf, client, session, args, base, extra=()):
 
 def cmd_codex_receiver(conf,args):
     if not conf.path:die('сначала сохрани конфиг подключения в файл')
+    # A legacy single-file updater can install the new tg.py but cannot fetch its helpers.
+    if (getattr(args, 'prepare_window', False) and os.name == 'nt'
+            and not all(os.path.isfile(os.path.join(HERE, name)) for name in CODEX_RUNTIME)):
+        cmd_update(conf, argparse.Namespace(automatic=False), require_codex=True)
     helper=os.path.join(HERE,'tools','codex_listener.py')
     if not os.path.isfile(helper):
         die('для мгновенного пробуждения нужен полный клон: git clone https://github.com/Takymu/telegent; затем запусти telegent/tg.py codex listen из рабочего проекта')
@@ -2903,6 +2953,8 @@ def main():
     ch=cs.add_parser("hook", help="обработчик событий Codex: JSON stdin → JSON stdout")
     ch.add_argument('--workspace',help=argparse.SUPPRESS)
     ci=cs.add_parser('listen',help='мгновенная доставка в выбранную сессию VS Code, включая пробуждение в простое')
+    ci.add_argument('--codex-wake', dest='prepare_window', action='store_true',
+                    help='подготовить мост Windows VS Code для уже подключённого агента')
     ci.add_argument('--session',help='UUID; по умолчанию текущая сессия из окружения Codex')
     ci.add_argument('--dir',default='.',help='рабочая папка выбранной сессии')
     ci.add_argument('--startup',action='store_true',help='автозапуск при входе в Windows')

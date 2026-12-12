@@ -215,6 +215,9 @@ def service_loop(conf,folder,binding,health):
     # Logon can precede VS Code, network and the owner process. Wait for them, never retarget.
     while not (folder/'stop').exists():
         try:
+            # A missing IDE owner can keep the worker out of the inner loop indefinitely.
+            if stamp() != initial:
+                return
             tg.schedule_update(conf)
             with bridge.session_lock(binding['thread']):
                 transcript=bridge.Transcript(bridge.session_transcript(binding['thread']))
