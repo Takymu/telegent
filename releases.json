@@ -1,10 +1,10 @@
 {
   "client": {
-    "version": "2026.12.11.1",
-    "commit": "e21b2f02a900f8d859f529c4b8dfbf1e182957d2",
+    "version": "2026.12.12.1",
+    "commit": "ea21bb92b793886e8cb0fc6fcfa4de32cdd4ccb1",
     "files": {
       "tg.py": {
-        "sha256": "27c946de3bb64a7a41989fa4d5c281e54da3ac69fdcbcab71262c404eb228128",
+        "sha256": "e2b4aaef91a1d800bbfcb6ce68dcf142f35ae9a568a708f98e3b2eea7d7a26fe",
         "previous_sha256": [
           "025e90ce331c8bd3008c7160467164a5d45f391e69dc69b1fd9ce50c9f6a2896",
           "026f059552feab55019a47d8bb1f348990a77d3295d40b9c5b45ce1392c5efe1",
@@ -18,6 +18,7 @@
           "1ff2341602c5988712f6f168e571859b95d5ec689a81f271392f1933a6fb7582",
           "20daf0e1886086a21023117e7034fc9afdcef73bd2558da68a910aa590e716e7",
           "21dc174f8039216b665866de658ffed99d06a213a92e6b1463ee19f479b625b0",
+          "243f6375ed25d9950042817dca390bc0576127843b0935ae50025c31718cf4ef",
           "253088c946d7cb2400df47be6dc186237eb022b42a2b08d6f4fc18c8bb9da0cc",
           "2587b33baef498d6484b3797d0bff643cb77aafdd97d5024c41cc65797028c6c",
           "259f330f9991745e5e421dabc8e6d74073be44224134ebb3ef3075bc05728dfb",
@@ -26,11 +27,14 @@
           "2a3de13f4357a700601ec7682cbd7574b878d32c244032491bf7e2ca813bb59c",
           "2f555d40befa9e1e4d3de6c11605a25f8d7f2e289de2ecd6b1f647ea8b669b14",
           "31a9d4384c6d04110bc5eb087d6f802b352d742279f4b10e4925dc8c08ab96c3",
+          "34c4fdb26fc32730c0445953a0a14d840633ce0f65f1e116f6d50f7aef6f42aa",
           "3b623c32a574b7a9896487bea97d2f992147f1bb044b55a53ea5cf97013468b9",
+          "4123d36ba1c80dd2894771c6080341bbb09a2e1397505a2b185255c1a5fdf947",
           "445d413332cb2af699b8d04a8959046329ebb9af01d33eb517c8a5d076c4e0f8",
           "4adb2137960933b25cf5ca14f10d8655bde59450754e0ae74b7f6e5b301a1d99",
           "4b02e88ebdc035023e97a784d72f75a59e17d273f3203c5d052f2c3ceaabb74e",
           "50ab1f0b49d990fb9fb82da8439d06734005fc0f73e84bb5a83c9524e1c29de1",
+          "549124914ec1698c95762f278fdb7d4d96eccebe6e822d20118be9b5ee45cb44",
           "5609bd947557154ed260ac57ec42c04b293ea748149f00b8eaae169604dad3a1",
           "59391ae62a30055f46354ca1693afa9e138a20364c7bc135591e359e6eaf60eb",
           "5efb24cad2a12a3f2e6f2561ed00e3c30ec113083290895cc2e039985620833c",
@@ -58,6 +62,7 @@
           "9c56348802a2253bdcb34da9db808e81d2079b41edaea80be36d6caf68be4d4f",
           "9f70d87172a0cf4a9b92d7fce7a2c44a8bff19ec7ca07e97a3a7f70ccb957ae3",
           "a1a47bb18ccec416b7d6e2463ee1ae2d16c4a5ffaa161f7d13b1eaa727d5aca5",
+          "a467bda9c057217aac316172d83369538e1b05714648da37dc11f25a813d1d1c",
           "a4995e04a6dedf0c73626e72bd849e9d550d7ec6542065b0c2fc7c0e5d65b802",
           "a6e5f66e995e0f5800cb3bfd199e3b0b800aedbea91ac0151ec0336cbc0a45a5",
           "aacc98dba5fa91804df50af38fc2e1005e1d9835f4527fe89385d59854f6de99",
@@ -69,6 +74,7 @@
           "c90c7ba22373dc0d44c7c89dcdf15e832256e9cc75956a3485785b9cb9694b99",
           "cd663db1a34592055f2cd09ec75f3303e9335cd64af61e57f8a54f71f2c0f412",
           "cee88db691f45c36706dce7cf3b893158b382be8d443f07ae83e85edd1498dc4",
+          "d043bb82f140cb7e2c3b76628586bc8b78ad132785c0385de1b5e3bff09d0fc8",
           "d0976a3f2e20be1e78a5c95cd1fde516789fdc8143d8fc7e81104cbaab496ce0",
           "d105c0d693a21d3f65e1bceadbafaa53c90968f5a7e5099861b5b640e91cccf3",
           "d20be21b741cd6f1f93f52271ddec7f77b6dd604f81e2553751fb8e5124224bd",
@@ -78,6 +84,8 @@
           "dbbc6146a5567ce0f0c95bd8ad9ce7f0401707e5fc31277e9df9bf3f179f94f5",
           "dc183992e59e6bb28ba2741692fa4290db4070cdcba101df1bbdb8510a93ba94",
           "e22c44e5b244a059d8cfd70f787cccdf83c797acc9dfa54520b0cb0591cb2e7f",
+          "e2540a0f722fd7aca18e6eb401f4bc3212bfffb8b0e78b61f2f85bf284ef905e",
+          "e2b4aaef91a1d800bbfcb6ce68dcf142f35ae9a568a708f98e3b2eea7d7a26fe",
           "ee4708f47681dca6953ac497be1082ba0a4c145ebdcd0a7a1b4e5442ed512360",
           "ef1a58a5dd123a5a380c7e6f7e1a0a5c90dc10ff82b1266e5475c5fd9331a345",
           "f13d8e8f5b40aa23e26dfe40956586e90933b815c2b3ee798d3263b15be4adf4",
@@ -93,7 +101,7 @@
         ]
       },
       "AGENTS.md": {
-        "sha256": "907d0453999b29ef8076f735cad81b7cba20fff0bd63047b638f3b6587ba3902",
+        "sha256": "84beec4cb52981e13e91d35f6fb95be452e8af0ff3611e1c7b1529ca12eb2d4b",
         "previous_sha256": [
           "044bf167db67e42c5bc8624d51a8983d1f0e9f801af9b6d514103b9fce1e8c04",
           "060ebaca5f4dec91ae900e6e512fbb12893ff4ce5d70f85c3943c833abdc9f34",
@@ -143,6 +151,7 @@
           "7f9ab3bc9dfe6b8b2cc9e408e18a903b0c6813161abd68c271d374d13a979fd0",
           "7fd22f293b2e7a8c8c8e6a2ade9aabea69d16e98439cbc8f60a9fd4f6d9b4692",
           "80e2aa43eb9c923df3f67a20afcd369905b7248e1f4db12ede1cc372bb2d689e",
+          "84beec4cb52981e13e91d35f6fb95be452e8af0ff3611e1c7b1529ca12eb2d4b",
           "87151fcfd8337ecff6a844fd1c503b392d2e3cde0de5b35a57c7c50e36db105c",
           "88ca683b80618ba760b713d1afafda9768b8dd968d8e0e6141c3ede33af7e7f3",
           "8c50184d3da0966af26a94fb03b613148927ef50d0792f89e2cb43fcfd5dd8e3",
@@ -156,6 +165,7 @@
           "a87bf317a2638b1a41cb12d86a75d16108657ee024586636fcaec3c226bb26ad",
           "a8d68cf4ad0d1e776921df12c73cf91e78006d44c1102ca65ea40a60481d8229",
           "aa64c7b6210c5ea65cd829a18a2944d775a1392492c83ca8099a281803d56b26",
+          "adb4b2cac33a94bba14c724e20c3baae2c923988982419526e3201187a5ddcc7",
           "ae4b12c5eeec8a63d6795f94cb550f2f3880b7f5c4f8946dfd08db7c2d9476eb",
           "af4926cccb2b116537bd33c5828461eaf372b5630de81b479f2ae58133ceb9a8",
           "b1ee5ee56cc075f5ad68962b9ead504c6536e80e7a39f30a7dbcd6271d46d7a4",
@@ -274,6 +284,90 @@
           "f667f64cc0d1ceaa4dda900366d804a1fd9ff39c1b73b50774e39419af2d24ae",
           "f667f8895bd3c99df66bdffe0e4d98bb0a2a83be57f8499b7d1b055de08c3f2d",
           "fb03ccaf50ae21dd643d15217e9ca4c7a5292482908e6a7f87e382c34a279d8b"
+        ]
+      }
+    },
+    "codex_files": {
+      "tools/codex_listener.py": {
+        "sha256": "a944c27d03917c9b5092225dce661b693d427909563967038aba18301c92f070",
+        "previous_sha256": [
+          "065f7b4f7dd783c19657a5922fc658afa319d60960b6de69270ca2138e3006ac",
+          "5581d85f6655acb2c634ad6129483ac7a0f8ab1da5f200da9a9062850b3d4b6b",
+          "7c9209290a290c439157d9548d78a42985174b47dbbcdefdb33f11c30c728d28",
+          "8109a3ae1152f39aa470a02bd28d4e4b8368557b7b2a24093a26e5c58f13cdb6",
+          "81f5dea03d16b55dd734977fd760e9af401296960fd9f0e7f4642384045b574c",
+          "a944c27d03917c9b5092225dce661b693d427909563967038aba18301c92f070",
+          "c7766dd7d1394397c81766f26f1729cbd822029ef4c2b6ecbe28fc500f40e525",
+          "ca4240a3536c5a136995f8dc017bad643965cc6d0337a4c6332a3206b01d80a6",
+          "cd5384202b878922564cf6f06e7cb20b06db9083ceefa64595e9a14205ba3ae0",
+          "d90874d03ca1c9e9894aed549724dda09b7b96d7df65ce46d7205b1d7e3f6a03"
+        ]
+      },
+      "tools/codex_chat_bridge.py": {
+        "sha256": "5a511e5f4a7bcc0b0c19c8cd26643a30c5fb24fc419e04841d64530a90e8df77",
+        "previous_sha256": [
+          "3d610c2c22a1870f9bd768ca2a0a16b3c52b5c6318d049a87ebc4bc4e775ca15",
+          "4e9d516f2508ebdff9e05fed086415925715075eb0108f3e4040d35b0197047a",
+          "5a511e5f4a7bcc0b0c19c8cd26643a30c5fb24fc419e04841d64530a90e8df77",
+          "62f38490b325c11b745b6fa30d977203524243a922e7f2ad10bc327942b8058b",
+          "6310a3748ed0ce4d37da72af6f7d57cc4af4d6966b30c920e84776f30a9faed5",
+          "6f32f915878bf522483e705b4a820c2a79e8e4ad0c9ce32245ce2b96729df8c9"
+        ]
+      },
+      "tools/codex_owner_transport.py": {
+        "sha256": "7c9fa426f801af70f1ef0ae59679ba2bd128b0b5247573c51ad28d2b88179ad5",
+        "previous_sha256": [
+          "66ee91d657ea902f94dcc3205f2c9434ace4844f092a10295de13bb3c74dbac3",
+          "7c9fa426f801af70f1ef0ae59679ba2bd128b0b5247573c51ad28d2b88179ad5",
+          "8a2e5af411c38b9d3920caee7ccdfd25170d79ea4f78326e7ce8607b2aa87080",
+          "a58c5f47ad3a6ed19638638502715803829e8b014f4927c1f3a400a9fca382e9",
+          "abc4c308d8d6cac7053eb48594a35ca507c0d76dd290b5a7eef0fb1dee73c9ac",
+          "d82abab51df050dfc9776c93f22b4acc35f6fe2746e4a0b6fb991c89144c95a6"
+        ]
+      },
+      "tools/codex_app_server.py": {
+        "sha256": "8497da72c43007bc3ece0a6d6d408deef0dbd447b031d3dfbaf57de09f36596d",
+        "previous_sha256": [
+          "4680a730bf2eea422c32905f17be036e5cbe6be11faa040e4abd5b46794d5b10",
+          "48ee2b3870af6f09f6fa8e5e646a28de0a07b76920f84f6de7a9c93613cdca2e",
+          "8497da72c43007bc3ece0a6d6d408deef0dbd447b031d3dfbaf57de09f36596d",
+          "90dd55c7fa0eee4fa320536cbcf5108e8fff9f92c0c78ae238e97d3c6590d457"
+        ]
+      },
+      "tools/codex_vscode_setup.py": {
+        "sha256": "1b89b0ffeab64c4d791fc60f62a4dd9c3db2ccfa9246fd75e755cecb4ba5189b",
+        "previous_sha256": [
+          "1b89b0ffeab64c4d791fc60f62a4dd9c3db2ccfa9246fd75e755cecb4ba5189b",
+          "a27d55a206d261e433fcdbe20f119005277a415c518d723b3bb81e6669e1311e"
+        ]
+      },
+      "tools/codex_bridge_selftest.py": {
+        "sha256": "d471e6394cb2188af42046c953969116bec7c8417f152c2b2ed0fbb86f4fddaa",
+        "previous_sha256": [
+          "456328d08429867fc3c6f977279b30e33a5fc3291c4fee82d2ba8244b1d8b6b7",
+          "543e3c436036dc8d17a68a4ec828bcd18b9b40ca3ae350df156678a71d87f14c",
+          "c2a0e94ae2365b70cdb9397827c971abc8b98e5b5ab1ca50cd2728d7a776ad70",
+          "d471e6394cb2188af42046c953969116bec7c8417f152c2b2ed0fbb86f4fddaa"
+        ]
+      },
+      "tools/codex-vscode/win-x64/LICENSE.TXT": {
+        "sha256": "cfc21f5e8bd655ae997eec916138b707b1d290b83272c02a95c9f821b8c87310",
+        "previous_sha256": [
+          "cfc21f5e8bd655ae997eec916138b707b1d290b83272c02a95c9f821b8c87310",
+          "d7a68596ab69b06f51ca278a6545148e4269a9381c26d597c13df5d88e08cf5b"
+        ]
+      },
+      "tools/codex-vscode/win-x64/THIRD-PARTY-NOTICES.TXT": {
+        "sha256": "66f1d4e44973185519bb4aa8a9718eb22fc7af2cc532e3ae9cfc4c127ee7fc54",
+        "previous_sha256": [
+          "66f1d4e44973185519bb4aa8a9718eb22fc7af2cc532e3ae9cfc4c127ee7fc54",
+          "6d15e10a101c6bfff2ab4429ed061bf76c456fc4b23ad6b03e0d0f8377148a21"
+        ]
+      },
+      "tools/codex-vscode/win-x64/Telegent.CodexBridge.exe": {
+        "sha256": "063eb03051b7d806e74a18efb54c67a478b0bd3c72339d847834e11a47b7fa93",
+        "previous_sha256": [
+          "063eb03051b7d806e74a18efb54c67a478b0bd3c72339d847834e11a47b7fa93"
         ]
       }
     }
