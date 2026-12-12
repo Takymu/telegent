@@ -457,7 +457,9 @@ def agent_step(conf, binding, folder, acp_factory=Acp, health=None, native=None)
         client = None
         batch = [m for m, _, _, _ in candidates]
         extra = reminders if selected is None else []
-        if len(batch) == 1:
+        if tg.incoming_agent_secret(batch[0], me):
+            text = tg.secret_notice(conf, me, batch, binding['thread'], key)
+        elif len(batch) == 1:
             text = notice(batch, binding, binding['config'], extra=extra)
         else:
             text = tg.batch_notice(conf, me, batch, binding['thread'], key, 'kimi')

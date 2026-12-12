@@ -286,8 +286,8 @@ def step(conf, config, session, transcript, folder, deliver=ipc.deliver):
                                 'transcript_path':str(transcript.path)})
     tg.codex_report_activity(conf, {'session_id':session}, bool(transcript.turn and transcript.busy), str(folder/'activity.json'))
     messages = tg.api_retry(conf, 'GET', '/api/messages?for_me=1&unacked=1&limit=1000')['messages']
-    wanted = [m for m in messages if command_authorized(conf, me, m)
-              and not m.get('deleted') and m['type'] not in ('status', 'approval')]
+    wanted = [m for m in messages if not m.get('deleted') and m['type'] not in ('status', 'approval')
+              and (command_authorized(conf, me, m) or tg.incoming_agent_secret(m, me))]
     held = False
     candidates = []
     scope = ipc.load_json(folder/'turn-scope.json')
@@ -317,8 +317,12 @@ def step(conf, config, session, transcript, folder, deliver=ipc.deliver):
         identity = 'telegent-message-' + str(ids[0]) if len(ids) == 1 else 'telegent-batch-' + json.dumps(ids)
         key = str(uuid.uuid5(uuid.UUID(session), identity))
         dispatch = f'dispatch-{ids[0] if len(ids) == 1 else key}.json'
-        text = (notice(candidates[0], config, session) if len(ids) == 1 else
-                tg.batch_notice(conf, me, candidates, session, key, 'development'))
+        if tg.incoming_agent_secret(candidates[0], me):
+            text = tg.secret_notice(conf, me, candidates, session, key)
+        elif len(ids) == 1:
+            text = notice(candidates[0], config, session)
+        else:
+            text = tg.batch_notice(conf, me, candidates, session, key, 'development')
         # All rows must reference the same durable receipt before the one IPC call.
         for mid in ids:
             ipc.write_receipt(folder/f'message-{mid}.json', {
@@ -333,7 +337,8 @@ def step(conf, config, session, transcript, folder, deliver=ipc.deliver):
         except (ipc.RpcError, OSError, subprocess.TimeoutExpired):
             held = True
     # IPC acceptance is not a model read. Only explicit observation enables forwarding.
-    sources = reply_sources(conf, session, transcript, folder, me, wanted)
+    commands = [m for m in wanted if command_authorized(conf, me, m)]
+    sources = reply_sources(conf, session, transcript, folder, me, commands)
     forward_completed(conf, session, transcript, folder, me, sources)
     forward_progress(conf, session, transcript, folder, sources)
     ipc.write_receipt(folder/'status.json', {'status': 'delivery_pending' if held else 'listening',

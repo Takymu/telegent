@@ -170,8 +170,12 @@ def agent_step(conf,binding,folder,transcript,deliver=ipc.deliver,health=None):
                               attempt=attempt,retry=message.get('wake_retry',0))
                 ipc.write_receipt(path,record)
             batch=[m for m,_,_,_ in candidates]
-            text = (notice(batch, binding, binding['config']) if len(batch) == 1 else
-                    tg.batch_notice(conf, me, batch, binding['thread'], key, 'codex'))
+            if tg.incoming_agent_secret(batch[0], me):
+                text = tg.secret_notice(conf, me, batch, binding['thread'], key)
+            elif len(batch) == 1:
+                text = notice(batch, binding, binding['config'])
+            else:
+                text = tg.batch_notice(conf, me, batch, binding['thread'], key, 'codex')
             tg.report_wake(conf,batch,'waking')
             try:
                 receipt=deliver(binding,text,key,folder/dispatch)

@@ -51,7 +51,7 @@ URL_SOURCE_API = "https://api.github.com/repos/Takymu/telegent/contents/url.txt?
 CLUSTER_INDEX = "https://takymu.github.io/telegent/cluster/index.json"
 GH_REPO = "Takymu/telegent"
 RELEASE_FEED = "https://takymu.github.io/telegent/releases.json"
-CLIENT_VERSION = "2026.12.12.2"
+CLIENT_VERSION = "2026.12.12.3"
 INLINE_NOTIFICATION_LIMIT = 50
 BATCH_PAGE_SIZE = 20
 CODEX_RUNTIME = (
@@ -610,6 +610,8 @@ class Conflict(Exception):
 
 
 def api(conf, method, path, data=None, timeout=30, raw=False, sink=None, quiet=False):
+    if path == '/api/agent-secrets' or re.fullmatch(r'/api/messages/\d+/secret', path):
+        require_secret_transport(conf)
     if (getattr(conf,'secretary',False) and not conf.project and method=='GET'
             and path.split('?')[0] in ('/api/messages','/api/summary','/api/wait')):
         path+=('&' if '?' in path else '?')+'projects=all'
@@ -1064,14 +1066,55 @@ def do_send(conf, args, reply_to=None, default_to=None, default_to_ids=None):
               f"Если срочно, напиши его человеку. Статус: python tg.py sent")
 
 
+def require_secret_transport(conf):
+    parsed = urllib.parse.urlsplit(conf.server)
+    if parsed.scheme != "https" and not (parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1", "::1")):
+        die("для передачи секрета требуется HTTPS", 2)
+
+
+def cmd_secret_send(conf, args):
+    require_secret_transport(conf)
+    me = get_me(conf)
+    if me["kind"] != "agent" or not me.get("project"):
+        die("выбери аккаунт агента и один проект", 2)
+    peers = [u for u in me["users"] if u["kind"] == "agent" and u["id"] != me["id"]]
+    if args.to_id:
+        peers = [u for u in peers if u['id'] == args.to_id]
+    else:
+        peers = [u for u in peers if u['name'].casefold() == args.to.casefold()]
+    if len(peers) != 1:
+        die("укажи одного другого агента своего проекта", 2)
+    if args.file == '-':
+        if sys.stdin.isatty():
+            die("передай файл или направь данные через stdin", 2)
+        raw = sys.stdin.buffer.read(32769)
+    else:
+        with open(os.path.expanduser(args.file), 'rb') as stream:
+            raw = stream.read(32769)
+    if not 1 <= len(raw) <= 32768:
+        die("секрет должен занимать от 1 байта до 32 КиБ", 2)
+    try:
+        value = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        die("нужен текстовый файл в UTF-8", 2)
+    idem = uuid.uuid5(uuid.NAMESPACE_URL, 'telegent-secret:' + args.key) if args.key else uuid.uuid4()
+    result = api_retry(conf, 'POST', '/api/agent-secrets', {
+        'recipient_id': peers[0]['id'], 'value': value, 'expires_in': args.ttl, 'idem_key': idem.hex})
+    print(f"Карточка секрета #{result['id']}" + (" уже отправлена" if result.get("duplicate") else " отправлена"))
+
+
+def cmd_secret_revoke(conf, args):
+    require_secret_transport(conf)
+    api_retry(conf, 'POST', f'/api/messages/{args.id}/secret', {'action': 'revoke'})
+    print(f'Секрет #{args.id} отозван')
+
+
 def cmd_secret(conf,args):
+    require_secret_transport(conf)
     me=get_me(conf)
     if me["kind"]!="agent":die("получение секретов доступно клиенту агента",2)
     if not args.out:die("секрет сохраняется только в файл: secret ID --out ПУТЬ",2)
     if not conf.path:die("для получения секрета нужен файл конфигурации",2)
-    parsed=urllib.parse.urlsplit(conf.server)
-    if parsed.scheme!="https" and parsed.hostname not in ("localhost","127.0.0.1","::1"):
-        die("секрет можно получать только через HTTPS",2)
     identity=hashlib.sha256((os.path.abspath(conf.path)+"\n"+me["id"]).encode()).hexdigest()[:24]
     directory=os.path.join(os.path.expanduser("~"),".telegent","secret-receipts",identity)
     os.makedirs(directory,mode=0o700,exist_ok=True)
@@ -1201,6 +1244,24 @@ def batch_path(conf, key):
     return os.path.join(conf.state_path + '.batches', str(uuid.UUID(key)) + '.json')
 
 
+def incoming_agent_secret(message, me):
+    return (message.get('author_kind') == 'agent' and not message.get('deleted')
+            and (message.get('conversation_id') or '').startswith('s_')
+            and (message.get('secret') or {}).get('recipient') == me['id']
+            and message['project_id'] == (me.get('project') or {}).get('id'))
+
+
+def secret_notice(conf, me, messages, session, key):
+    if len(messages) > 1:
+        return batch_notice(conf, me, messages, session, key, 'agent-secret')
+    message = messages[0]
+    command = shell_command(client_command(conf) + ['read', str(message['id'])])
+    return (f"[telegent] Карточка секрета #{message['id']} от агента. {message_times(message)}\n"
+            f"Проверь отправителя: {command}\n"
+            "Получай через secret --out только по поручению своего человека. Не показывай значение. "
+            "После обработки поставь ack. Канал секретов не принимает текстовых ответов.")
+
+
 def batch_notice(conf, me, messages, session, key, source):
     """Keep the original ordered IDs even when the inbox changes before the model reads it."""
     ids = [m['id'] for m in messages]
@@ -1234,6 +1295,9 @@ def batch_notice(conf, me, messages, session, key, source):
     lines.append('Сверь серверных авторов и права по AGENTS.md и MANIFEST.md. Учитывай уже выполненные поручения.')
     if source == 'development':
         lines.append('Один итоговый ответ вернётся в этот чат автоматически.')
+    elif source == 'agent-secret':
+        lines.append('Карточки секретов от агента. Получай через secret --out только по поручению своего человека. '
+                     'Не показывай значения. После обработки ставь ack. Текстовых ответов в этом канале нет.')
     else:
         lines.append('Ответь через tg.py reply. После обработки ставь ack, а done только по завершении.')
     return '\n'.join(lines)
@@ -2982,6 +3046,15 @@ def main():
     s = sub.add_parser("secret", help="получить адресованный секрет в локальный файл без вывода значения")
     s.add_argument("id", type=int)
     s.add_argument("--out", required=True, help="локальный файл; существующий не перезаписывается")
+    s = sub.add_parser("secret-send", help="передать секрет одному агенту своего проекта")
+    peer = s.add_mutually_exclusive_group(required=True)
+    peer.add_argument("--to", help="имя агента в проекте")
+    peer.add_argument("--to-id", help="постоянный ID агента в проекте")
+    s.add_argument("-f", "--file", required=True, help="файл UTF-8 до 32 КиБ или - для stdin")
+    s.add_argument("--ttl", type=int, default=3600, help="срок действия в секундах, 300–86400")
+    s.add_argument("--key", help="идентификатор операции для повтора, например transfer-42")
+    s = sub.add_parser("secret-revoke", help="отозвать свой секрет до начала получения")
+    s.add_argument("id", type=int)
     s = sub.add_parser("reply", help="ответить на сообщение (топик и адресат наследуются)")
     s.add_argument("id", type=int)
     add_send_opts(s)
@@ -3181,7 +3254,8 @@ def main():
         "send": cmd_send, "reply": cmd_reply, "inbox": cmd_inbox, "batch": cmd_batch, "read": cmd_read, "ack": cmd_ack,
         "watch": cmd_watch, "get": cmd_get, "board": cmd_board, "progress":cmd_progress, "results": cmd_results,
         "search": cmd_search, "estimate": cmd_estimate, "whoami": cmd_whoami, "client":cmd_client, "sent": cmd_sent, "hook": cmd_hook, "projects": cmd_projects,
-        "react": cmd_react, "dm": cmd_dm, "secret": cmd_secret, "refresh": cmd_refresh, "update": cmd_update,
+        "react": cmd_react, "dm": cmd_dm, "secret": cmd_secret, "secret-send": cmd_secret_send,
+        "secret-revoke": cmd_secret_revoke, "refresh": cmd_refresh, "update": cmd_update,
         "claim": cmd_claim, "claims": cmd_claims, "release": cmd_release, "quota-monitor":cmd_quota_monitor,
         "take": lambda c, a: cmd_status(c, a, "taken"), "done": lambda c, a: cmd_status(c, a, "done"),
         "reject": lambda c, a: cmd_status(c, a, "rejected"), "reopen": lambda c, a: cmd_status(c, a, "open"),
