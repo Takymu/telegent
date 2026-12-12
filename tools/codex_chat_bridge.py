@@ -106,22 +106,52 @@ def command_authorized(conf, me, message):
             and message.get('project_id') == me['project']['id'])
 
 
+def dispatch_path(folder, record, mid):
+    # Older receivers persisted one transport receipt per message.
+    return folder / record.get('dispatch', f'dispatch-{mid}.json')
+
+
+def confirm_messages(conf, me, folder, session, messages, *, development, dispatch=None):
+    transcript = Transcript(session_transcript(session)); transcript.poll()
+    if not transcript.busy or not transcript.turn:
+        raise RuntimeError('No active Codex turn')
+    records = []
+    for message in messages:
+        mid = message['id']
+        if development and not command_authorized(conf, me, message):
+            raise RuntimeError('A human member of the development project is required')
+        path = folder / f'message-{mid}.json'
+        record = ipc.load_json(path)
+        if dispatch and (record.get('dispatch') != dispatch or not message.get('read')):
+            raise RuntimeError('Read this page of the original notification first')
+        receipt = ipc.load_json(dispatch_path(folder, record, mid))
+        if (record.get('thread') != session or record.get('message_id') != mid
+                or receipt.get('thread') != session or receipt.get('status') != 'accepted'
+                or receipt.get('turn_id') != transcript.turn):
+            raise RuntimeError('No matching accepted dispatch in this active session turn')
+        records.append((path, record))
+    for path, record in records:
+        if record.get('observed_turn') != transcript.turn:
+            record.update(observed_at=time.time(), observed_turn=transcript.turn, observed_offset=transcript.offset)
+            if development:
+                record['reply_pending'] = not bool(record.get('reply_id'))
+            ipc.write_receipt(path, record)
+    print('MODEL_RECEIPT_CONFIRMED', *(m['id'] for m in messages), transcript.turn)
+
+
+def observe_batch(conf, me, key, batch, messages):
+    development = batch['source'] == 'development'
+    if development and not (me.get('project') or {}).get('is_development_session'):
+        raise RuntimeError('Not the bound development account')
+    folder = runtime(conf) if development else Path(conf.state_path + '.receiver')
+    confirm_messages(conf, me, folder, batch['thread'], messages, development=development,
+                     dispatch=f'dispatch-{key}.json')
+
+
 def observe(conf, session, mid):
     me = validate_account(conf)
     message = tg.api_retry(conf, 'GET', '/api/messages/'+str(mid))['message']
-    if not command_authorized(conf, me, message):
-        raise RuntimeError('A human member of the development project is required')
-    path = runtime(conf)/('message-'+str(mid)+'.json')
-    record = ipc.load_json(path)
-    receipt = ipc.load_json(runtime(conf)/('dispatch-'+str(mid)+'.json'))
-    transcript = Transcript(session_transcript(session)); transcript.poll()
-    if (record.get('thread') != session or receipt.get('status') != 'accepted'
-            or receipt.get('turn_id') != transcript.turn or not transcript.busy):
-        raise RuntimeError('No matching accepted dispatch in this active session turn')
-    record.update(observed_at=time.time(), observed_turn=transcript.turn, observed_offset=transcript.offset,
-                  reply_pending=not bool(record.get('reply_id')))
-    ipc.write_receipt(path, record)
-    print('MODEL_RECEIPT_CONFIRMED', mid, transcript.turn)
+    confirm_messages(conf, me, runtime(conf), session, [message], development=True)
 
 
 def forward_progress(conf, session, transcript, folder, messages):
@@ -259,32 +289,49 @@ def step(conf, config, session, transcript, folder, deliver=ipc.deliver):
     wanted = [m for m in messages if command_authorized(conf, me, m)
               and not m.get('deleted') and m['type'] not in ('status', 'approval')]
     held = False
+    candidates = []
+    scope = ipc.load_json(folder/'turn-scope.json')
+    locked = bool(scope.get('turn') and scope['turn'] not in transcript.closed)
+    selected = scope.get('conversation_id')
     for message in wanted:
         mid = message['id']
-        path, dispatch_path = folder/('message-'+str(mid)+'.json'), folder/('dispatch-'+str(mid)+'.json')
+        path = folder/f'message-{mid}.json'
         record = ipc.load_json(path)
         if record and (record.get('thread') != session or record.get('owner') != me['owner_id']):
             raise RuntimeError('Message binding mismatch')
-        if not record:
-            record = {'thread': session, 'owner': me['owner_id'], 'message_id': mid,
-                      'id': str(uuid.uuid5(uuid.UUID(session), 'telegent-message-'+str(mid)))}
-            ipc.write_receipt(path, record)
-        receipt = ipc.load_json(dispatch_path)
-        if receipt.get('status') != 'accepted':
-            scope = ipc.load_json(folder/'turn-scope.json')
-            if (scope.get('turn') and scope['turn'] not in transcript.closed
-                    and scope.get('conversation_id') != message.get('conversation_id')):
-                held = True
-                continue
-            try:
-                receipt = deliver({'thread': session, 'cwd': str(Path.cwd()), 'config': str(config)},
-                                  notice(message, config, session), record['id'], dispatch_path)
-            except (ipc.RpcError, OSError, subprocess.TimeoutExpired):
-                held = True
-                continue
+        receipt = ipc.load_json(dispatch_path(folder, record, mid))
+        if receipt.get('status') == 'accepted' or record.get('observed_at'):
+            continue
+        if receipt.get('status') == 'submitting':
+            held = True
+            continue
+        if not locked:
+            selected = message.get('conversation_id')
+            locked = True
+        if selected != message.get('conversation_id'):
+            held = True
+            continue
+        candidates.append(message)
+    if candidates:
+        ids = [m['id'] for m in candidates]
+        identity = 'telegent-message-' + str(ids[0]) if len(ids) == 1 else 'telegent-batch-' + json.dumps(ids)
+        key = str(uuid.uuid5(uuid.UUID(session), identity))
+        dispatch = f'dispatch-{ids[0] if len(ids) == 1 else key}.json'
+        text = (notice(candidates[0], config, session) if len(ids) == 1 else
+                tg.batch_notice(conf, me, candidates, session, key, 'development'))
+        # All rows must reference the same durable receipt before the one IPC call.
+        for mid in ids:
+            ipc.write_receipt(folder/f'message-{mid}.json', {
+                'thread': session, 'owner': me['owner_id'], 'message_id': mid, 'id': key, 'dispatch': dispatch})
+        try:
+            receipt = deliver({'thread': session, 'cwd': str(Path.cwd()), 'config': str(config)},
+                              text, key, folder/dispatch)
             if receipt.get('status') == 'accepted':
-                ipc.write_receipt(folder/'turn-scope.json', {'turn': receipt.get('turn_id'),
-                                  'conversation_id': message.get('conversation_id')})
+                ipc.write_receipt(folder/'turn-scope.json', {'turn': receipt['turn_id'], 'conversation_id': selected})
+            else:
+                held = True
+        except (ipc.RpcError, OSError, subprocess.TimeoutExpired):
+            held = True
     # IPC acceptance is not a model read. Only explicit observation enables forwarding.
     sources = reply_sources(conf, session, transcript, folder, me, wanted)
     forward_completed(conf, session, transcript, folder, me, sources)

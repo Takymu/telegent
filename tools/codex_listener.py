@@ -100,15 +100,7 @@ def observe(conf,mid):
     folder=runtime(conf);binding=ipc.load_json(folder/'binding.json');me=validate(conf,binding)
     message=tg.api_retry(conf,'GET','/api/messages/'+str(mid))['message']
     if message['project_id']!=me['project']['id']:raise RuntimeError('Foreign message')
-    path=folder/('message-'+str(mid)+'.json');record=ipc.load_json(path)
-    receipt=ipc.load_json(folder/record.get('dispatch','missing.json'))
-    transcript=bridge.Transcript(bridge.session_transcript(binding['thread']));transcript.poll()
-    if (record.get('thread')!=binding['thread'] or receipt.get('status')!='accepted'
-            or receipt.get('turn_id')!=transcript.turn or not transcript.busy):
-        raise RuntimeError('No accepted dispatch in this active turn')
-    record.update(observed_at=time.time(),observed_turn=transcript.turn,observed_offset=transcript.offset)
-    ipc.write_receipt(path,record)
-    print('MODEL_RECEIPT_CONFIRMED',mid,transcript.turn)
+    bridge.confirm_messages(conf, me, folder, binding['thread'], [message], development=False)
 
 
 def probe(conf,nonce=None):
@@ -160,7 +152,6 @@ def agent_step(conf,binding,folder,transcript,deliver=ipc.deliver,health=None):
         if requested or receipt.get('status')=='accepted':attempt+=1
         if not requested and receipt.get('status')=='accepted' and attempt>3:attention.append(message);continue
         candidates.append((message,path,record,attempt))
-        if len(candidates)==10:break
     held=False
     if candidates:
         # Public and private conversations must never share an injected model turn.
@@ -169,6 +160,7 @@ def agent_step(conf,binding,folder,transcript,deliver=ipc.deliver,health=None):
         scope_thread=scope.get('thread') or (binding['thread'] if not binding.get('previous_sessions') else None)
         if scope_thread==binding['thread'] and scope.get('turn') and scope['turn'] not in transcript.closed:selected=scope.get('conversation_id')
         candidates=[row for row in candidates if row[0].get('conversation_id')==selected]
+        if not candidates:held=True
         if candidates:
             identity='messages:'+json.dumps([(m['id'],attempt) for m,_,_,attempt in candidates])
             key=str(uuid.uuid5(uuid.UUID(binding['thread']),identity));dispatch='dispatch-'+key+'.json'
@@ -178,9 +170,11 @@ def agent_step(conf,binding,folder,transcript,deliver=ipc.deliver,health=None):
                               attempt=attempt,retry=message.get('wake_retry',0))
                 ipc.write_receipt(path,record)
             batch=[m for m,_,_,_ in candidates]
+            text = (notice(batch, binding, binding['config']) if len(batch) == 1 else
+                    tg.batch_notice(conf, me, batch, binding['thread'], key, 'codex'))
             tg.report_wake(conf,batch,'waking')
             try:
-                receipt=deliver(binding,notice(batch,binding,binding['config']),key,folder/dispatch)
+                receipt=deliver(binding,text,key,folder/dispatch)
                 if receipt.get('status')=='accepted':
                     ipc.write_receipt(folder/'turn-scope.json',{'turn':receipt['turn_id'],'thread':binding['thread'],'conversation_id':selected})
                     tg.report_wake(conf,batch,'started')

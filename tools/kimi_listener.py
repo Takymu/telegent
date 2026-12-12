@@ -439,8 +439,6 @@ def agent_step(conf, binding, folder, acp_factory=Acp, health=None, native=None)
             continue
         attempt = max(1, record.get('attempt', 0) + 1)
         candidates.append((message, path, record, attempt))
-        if len(candidates) == 10:
-            break
     state = conf.load_state()
     reminders = tg.reminder_lines(conf, state)
     held = False
@@ -449,7 +447,8 @@ def agent_step(conf, binding, folder, acp_factory=Acp, health=None, native=None)
         selected = candidates[0][0].get('conversation_id')
         candidates = [row for row in candidates if row[0].get('conversation_id') == selected]
         identity = 'messages:' + json.dumps([(m['id'], attempt) for m, _, _, attempt in candidates])
-        dispatch = 'dispatch-' + str(uuid.uuid5(uuid.NAMESPACE_URL, binding['thread'] + ':' + identity)) + '.json'
+        key = str(uuid.uuid5(uuid.NAMESPACE_URL, binding['thread'] + ':' + identity))
+        dispatch = 'dispatch-' + key + '.json'
         for message, path, record, attempt in candidates:
             record.update(thread=binding['thread'], message_id=message['id'], dispatch=dispatch,
                           attempt=attempt, retry=message.get('wake_retry',0))
@@ -457,6 +456,13 @@ def agent_step(conf, binding, folder, acp_factory=Acp, health=None, native=None)
         write_receipt(folder / dispatch, {'status': 'connecting', 'thread': binding['thread'], 'attempt': attempt})
         client = None
         batch = [m for m, _, _, _ in candidates]
+        extra = reminders if selected is None else []
+        if len(batch) == 1:
+            text = notice(batch, binding, binding['config'], extra=extra)
+        else:
+            text = tg.batch_notice(conf, me, batch, binding['thread'], key, 'kimi')
+            if extra:
+                text += '\n' + '\n'.join(extra)
         tg.report_wake(conf, batch, 'waking')
         try:
             client = acp_factory(binding)
@@ -465,8 +471,7 @@ def agent_step(conf, binding, folder, acp_factory=Acp, health=None, native=None)
             write_receipt(folder / dispatch, {'status': 'submitting', 'thread': binding['thread'], 'attempt': attempt})
             client.on_turn_start = lambda: tg.report_wake(conf, batch, 'started')
             if health:health.set('working')
-            client.prompt(notice(batch, binding, binding['config'],
-                                 extra=reminders if selected is None else []))
+            client.prompt(text)
             client.close()  # Drain native stderr before treating an empty end_turn as delivery.
             if record_quota(conf, client): raise AcpError('Kimi usage allowance exhausted')
             if getattr(client, 'response_seen', False): tg.quota_record(conf, {'provider':'kimi', 'state':'ok'})

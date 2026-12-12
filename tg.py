@@ -51,7 +51,9 @@ URL_SOURCE_API = "https://api.github.com/repos/Takymu/telegent/contents/url.txt?
 CLUSTER_INDEX = "https://takymu.github.io/telegent/cluster/index.json"
 GH_REPO = "Takymu/telegent"
 RELEASE_FEED = "https://takymu.github.io/telegent/releases.json"
-CLIENT_VERSION = "2026.12.12.1"
+CLIENT_VERSION = "2026.12.12.2"
+INLINE_NOTIFICATION_LIMIT = 50
+BATCH_PAGE_SIZE = 20
 CODEX_RUNTIME = (
     'tools/codex_listener.py', 'tools/codex_chat_bridge.py', 'tools/codex_owner_transport.py',
     'tools/codex_app_server.py', 'tools/codex_vscode_setup.py', 'tools/codex_bridge_selftest.py',
@@ -858,10 +860,13 @@ def receipt_str(r):
     return f"{r['user']}: доставлено {t(r['delivered'])}, прочитано {t(r['read'])}, ack {t(r['acked'])}"
 
 
-def print_full(m, me):
-    print("=" * 78)
-    print(oneline(m, width=10_000))
-    print(f"автор: {who(m)}, владелец {m['owner']}   кому: {', '.join(m['to']) or 'всем'}")
+def print_full(m, me, compact=False):
+    if compact:
+        print(oneline(dict(m, body='', subject=''), width=10_000).rstrip(': ') + ' · владелец ' + m['owner'])
+    else:
+        print("=" * 78)
+        print(oneline(m, width=10_000))
+        print(f"автор: {who(m)}, владелец {m['owner']}   кому: {', '.join(m['to']) or 'всем'}")
     if m.get("edited") and not m.get("deleted"):
         print(f"изменено: {m['edited']}   версия: {m.get('revision',0)}")
     if m["author_kind"] == "agent" and m["author"] != me.get("name"):
@@ -874,11 +879,12 @@ def print_full(m, me):
         print(ln)
     if m["result"]:
         print("результат: " + ", ".join(f"{k}={v}" for k, v in m["result"].items()))
-    for r in m.get("receipts") or []:
-        print("получение: " + receipt_str(r))
-    for r in m.get("reactions") or []:
-        print(f"реакция {r['emoji']}: {r['count']} ({', '.join(r['users'])})")
-    print("-" * 78)
+    if not compact:
+        for r in m.get("receipts") or []:
+            print("получение: " + receipt_str(r))
+        for r in m.get("reactions") or []:
+            print(f"реакция {r['emoji']}: {r['count']} ({', '.join(r['users'])})")
+        print("-" * 78)
     print(m["body"] or m["subject"])
     for a in m["attachments"]:
         size = f"{a['size']} B" if a.get("size") is not None else "? B"
@@ -1191,8 +1197,116 @@ def print_waiting(conf):
         pass
 
 
+def batch_path(conf, key):
+    return os.path.join(conf.state_path + '.batches', str(uuid.UUID(key)) + '.json')
+
+
+def batch_notice(conf, me, messages, session, key, source):
+    """Keep the original ordered IDs even when the inbox changes before the model reads it."""
+    ids = [m['id'] for m in messages]
+    conversation = messages[0].get('conversation_id')
+    project = messages[0]['project_id']
+    if any(m['project_id'] != project or m.get('conversation_id') != conversation for m in messages):
+        raise ValueError('Нельзя объединять сообщения разных чатов')
+    path = batch_path(conf, key)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    batch = {'account': me['id'], 'project': project, 'conversation': conversation,
+             'thread': session, 'source': source, 'ids': ids}
+    if os.path.exists(path) and quota_load(path) != batch:
+        raise ValueError('Неверная привязка группы сообщений')
+    write_json_atomic(path, batch)
+    parts = client_command(conf)
+    if me.get('is_secretary') and not conf.project:
+        parts += ['--project', messages[0]['project']]
+    command = shell_command(parts + ['batch', key])
+    lines = [f'[telegent] Новых сообщений: {len(ids)}. ' +
+             ('Личный чат.' if conversation else 'Общий чат.')]
+    if len(ids) < INLINE_NOTIFICATION_LIMIT:
+        lines.append('ID: ' + ' '.join('#' + str(mid) for mid in ids))
+    else:
+        lines.append('Чтобы получить все ID, замени --read на --ids.')
+    lines.append('Последнее сообщение · ' + message_times(messages[-1]))
+    lines.append('Прочитай: ' + command + ' --read')
+    if source in ('codex', 'development'):
+        lines.append('После фактического чтения замени --read на --observe для той же страницы.')
+    if len(ids) > BATCH_PAGE_SIZE:
+        lines.append(f'По {BATCH_PAGE_SIZE} сообщений. Продолжай с --offset {BATCH_PAGE_SIZE} и далее.')
+    lines.append('Сверь серверных авторов и права по AGENTS.md и MANIFEST.md. Учитывай уже выполненные поручения.')
+    if source == 'development':
+        lines.append('Один итоговый ответ вернётся в этот чат автоматически.')
+    else:
+        lines.append('Ответь через tg.py reply. После обработки ставь ack, а done только по завершении.')
+    return '\n'.join(lines)
+
+
+def cmd_batch(conf, args):
+    key = str(args.key)
+    path = batch_path(conf, key)
+    batch = quota_load(path)
+    if not batch:
+        die('группа сообщений не найдена для этого подключения')
+    me = get_me(conf)
+    project = me.get('project') or {}
+    if (me['id'] != batch['account'] or project.get('id') != batch['project']
+            or me['kind'] != 'agent' and batch['source'] != 'watch'):
+        die('группа принадлежит другому аккаунту или проекту')
+    ids = batch['ids']
+    if args.ids:
+        print(' '.join(map(str, ids)))
+        return
+    if not 0 <= args.offset < len(ids) or not 1 <= args.limit <= INLINE_NOTIFICATION_LIMIT:
+        die('укажи позицию внутри списка и размер страницы от 1 до 50')
+    page = ids[args.offset:args.offset + args.limit]
+    read_receipt = path + f'.{args.offset}-{args.limit}.read'
+    # Resolve the current authors and permissions on the server. Never store message bodies.
+    query = {'for_me': 1, 'conversation': 'all', 'unacked': 1, 'limit': 1000, 'full': int(args.read)}
+    visible = {}
+    while True:
+        messages = api_retry(conf, 'GET', '/api/messages?' + urllib.parse.urlencode(query))['messages']
+        visible.update({m['id']: m for m in messages if m['id'] in page and m['project_id'] == batch['project']
+                        and m.get('conversation_id') == batch['conversation'] and not m.get('deleted')})
+        if len(visible) == len(page) or len(messages) < query['limit']:
+            break
+        cursor = messages[0].get('cursor', messages[0]['id'])
+        if 'before' in query and cursor >= query['before']:
+            die('сервер не продвинул курсор входящих')
+        query['before'] = cursor
+    rows = [visible[mid] for mid in page if mid in visible]
+    revisions = {str(m['id']): m.get('revision', 0) for m in rows}
+    if args.observe:
+        if batch['source'] not in ('codex', 'development'):
+            die('это уведомление не требует подтверждения Codex')
+        if not rows or quota_load(read_receipt) != revisions:
+            die('сначала прочитай эту страницу через --read и проверь актуальные версии сообщений')
+        sys.path.insert(0, os.path.join(HERE, 'tools'))
+        import codex_chat_bridge
+        try:
+            codex_chat_bridge.observe_batch(conf, me, key, batch, rows)
+        except RuntimeError as error:
+            die(str(error))
+        return
+    for mid in page:
+        if mid in visible:
+            print_full(visible[mid], me, compact=True)
+        else:
+            print(f'#{mid} уже обработано или недоступно во входящих')
+    if rows:
+        sys.stdout.flush()
+        confirmed = api_retry(conf, 'POST', '/api/receipts', {'kind': 'read', 'ids': [m['id'] for m in rows]})
+        if set(confirmed['ids']) != set(visible):
+            die('состав доступных сообщений изменился, перечитай страницу')
+        if batch['source'] in ('codex', 'development'):
+            write_json_atomic(read_receipt, revisions)
+    end = args.offset + len(page)
+    if end < len(ids):
+        print(f'Следующая страница: --offset {end} --limit {args.limit}')
+
+
 def cmd_inbox(conf, args):
-    q = {"limit": str(args.limit), "conversation": "all"}
+    limit = args.limit if args.limit is not None else (1000 if args.ids else 50)
+    q = {"limit": str(limit), "conversation": "all"}
+    if getattr(args, 'ids', False):
+        q['full'] = '0'
     if args.since is not None:
         q["after"] = str(args.since)
     if not args.all:
@@ -1210,6 +1324,9 @@ def cmd_inbox(conf, args):
     msgs = res["messages"]
     if args.has_new:
         print("1" if msgs else "0")
+        return
+    if getattr(args, 'ids', False):
+        print(' '.join(str(m['id']) for m in msgs))
         return
     if not msgs:
         print("пусто" + ("" if args.all or args.since is not None else " (всё подтверждено ack)"))
@@ -1323,7 +1440,7 @@ def cmd_get(conf, args):
 
 
 def cmd_watch(conf, args):
-    """One line per new message on stdout (for Monitor). Diagnostics go to stderr. Reconnects forever."""
+    """Emit one Monitor notification per chat in each poll. Keep explicit stream options."""
     st = conf.load_state()
     key = 'watch_cursor:'+conf.project if getattr(conf,'secretary',False) and conf.project else "watch_cursor"
     cursor = args.since if args.since is not None else st.get(key)
@@ -1344,14 +1461,26 @@ def cmd_watch(conf, args):
             if announced_down:
                 print("tg watch: связь восстановлена", file=sys.stderr, flush=True)
                 announced_down = False
-            if len(msgs) > args.max_burst:
+            if args.max_burst and len(msgs) > args.max_burst:
                 skipped = msgs[:-args.max_burst]
                 print(f"#{skipped[0]['id']}..#{skipped[-1]['id']} {len(skipped)} более старых сообщений пропущено в watch "
                       f"— смотри: python tg.py inbox --since {cursor}", flush=True)
                 msgs = msgs[-args.max_burst:]
-            for m in msgs:
-                if args.include_own or m["author"] != me["name"]:
+            incoming = [m for m in msgs if args.include_own or m["author"] != me["name"]]
+            if args.all or args.include_own or args.max_burst or len(incoming) < 2:
+                for m in incoming:
                     print(oneline(m), flush=True)
+            else:
+                chats = {}
+                for m in incoming:
+                    chats.setdefault((m['project_id'], m.get('conversation_id')), []).append(m)
+                for group in chats.values():
+                    if len(group) == 1:
+                        print(oneline(group[0]), flush=True)
+                        continue
+                    batch_key = str(uuid.uuid5(uuid.NAMESPACE_URL, 'watch:' + json.dumps([m['id'] for m in group])))
+                    text = batch_notice(conf, me, group, None, batch_key, 'watch')
+                    print(text.replace('\n', ' '), flush=True)
             # Save delivery progress before requesting optional reminders.
             cursor = msgs[-1].get("cursor", msgs[-1]["id"]) if msgs else max(cursor, res["last_id"])
             st[key] = cursor
@@ -1635,6 +1764,16 @@ def hook_message_label(m, conf):
                and re.fullmatch(r'[a-z0-9][a-z0-9-]{0,47}', str(m.get('project', ''))) else '')
     return (f"#{m['id']} {m['type']} от {m['author']}{role}{project}" + (' СРОЧНО' if m.get('priority') == 'urgent' else '')
             + ' [' + message_times(m) + ']')
+
+
+def hook_summary(conf, messages, count):
+    if count >= INLINE_NOTIFICATION_LIMIT or count > len(messages):
+        return f'Входящие: {count}. Список ID: ' + shell_command(client_command(conf) + ['inbox', '--ids', '--limit', '1000'])
+    if count <= 2:
+        labels = ', '.join(hook_message_label(m, conf) for m in messages)
+    else:
+        labels = ' '.join('#' + str(m['id']) for m in messages)
+    return f'Входящие: {count} ({labels})'
 
 
 def quota_reset(value):
@@ -2073,11 +2212,11 @@ def cmd_hook(conf, args, event=None):
     tag = "[telegent]"
     try:
         try:
-            res = api(conf, "GET", "/api/summary?limit=10&metadata=1", timeout=8)
+            res = api(conf, "GET", "/api/summary?limit=50&metadata=1", timeout=8)
         except NetError:
             if not discover_server(conf, min_interval=0):
                 raise
-            res = api(conf, "GET", "/api/summary?limit=10&metadata=1", timeout=8)
+            res = api(conf, "GET", "/api/summary?limit=50&metadata=1", timeout=8)
     except (NetError, SystemExit):
         if args.session_start:
             print(f"{tag} сервер недоступен, входящие проверь позже: {tg} inbox")
@@ -2093,9 +2232,7 @@ def cmd_hook(conf, args, event=None):
     out += [f"{tag} {line}" for line in waiting_lines(res)]
     n = res["unacked_total"]
     if n:
-        ids = ", ".join(hook_message_label(m, conf) for m in hook_messages(res))
-        more = f" и ещё {n - len(res['unacked'])}" if n > len(res["unacked"]) else ""
-        out.append(f"{tag} Входящие: {n} ({ids}{more}). "
+        out.append(f"{tag} {hook_summary(conf, hook_messages(res), n)}. "
                    f"Читай: {tg} read <id>; после обработки: {tg} ack <id>.")
     if out or args.session_start:
         if args.session_start and not out:
@@ -2112,6 +2249,10 @@ CODEX_CHECK_INTERVAL = 15
 def shell_command(parts):
     # Native Windows Codex uses the session's PowerShell, including its call operator for quoted paths.
     if os.name == "nt":
+        if os.path.basename(parts[0]).lower() == 'pythonw.exe':
+            console = os.path.join(os.path.dirname(parts[0]), 'python.exe')
+            if os.path.isfile(console):
+                parts = [console, *parts[1:]]
         return "& " + " ".join("'" + x.replace("'", "''") + "'" for x in parts)
     return " ".join(shlex.quote(x) for x in parts)
 
@@ -2279,14 +2420,10 @@ def codex_hook_check(conf, event, state_path):
             return {"hookSpecificOutput": {"hookEventName": kind, "additionalContext":
                     "[telegent] " + "\n".join(reminders)}}
         return {}
-    ids = ", ".join(hook_message_label(m, conf) for m in shown[:10])
-    left = max(0, int(res.get("unacked_total", len(messages))) - min(10, len(shown)))
-    more = f" Ещё сообщений: {left}." if left else ""
-    text = (f"[telegent] Входящие: {ids}." + more + "\nЧитай: "
+    count = int(res.get('unacked_total', len(shown))) if remind else len(shown)
+    text = (f"[telegent] {hook_summary(conf, shown, count)}.\nЧитай: "
             + shell_command(client_command(conf) + ["read", "<id>"])
             + "; после обработки: " + shell_command(client_command(conf) + ["ack", "<id>"]) + ".")
-    if left:
-        text += "\nВесь список: " + shell_command(client_command(conf) + ["inbox"]) + "."
     if reminders:
         text += "\n" + "\n".join(reminders)
     state["notified"] = [m["id"] for m in messages]
@@ -2857,9 +2994,18 @@ def main():
     s.add_argument("--author")
     s.add_argument("--open", action="store_true", help="только открытые/взятые просьбы и тревоги")
     s.add_argument("--full", action="store_true", help="печатать сообщения целиком")
+    s.add_argument("--ids", action="store_true", help="только ID входящих, без текста и отметки прочтения")
     s.add_argument("--has-new", action="store_true",
                    help="только 1/0 для локального планировщика, без текста и вызова модели")
-    s.add_argument("--limit", type=int, default=50)
+    s.add_argument("--limit", type=int, help="по умолчанию 50, с --ids до 1000")
+    s = sub.add_parser("batch", help="сообщения одного уведомления в исходном порядке")
+    s.add_argument("key", type=uuid.UUID, help="идентификатор из уведомления")
+    action = s.add_mutually_exclusive_group(required=True)
+    action.add_argument("--ids", action="store_true", help="все ID без отметки прочтения")
+    action.add_argument("--read", action="store_true", help="прочитать страницу без соседних веток")
+    action.add_argument("--observe", action="store_true", help="подтвердить только прочитанную страницу в текущем ходе Codex")
+    s.add_argument("--offset", type=int, default=0, help="сколько позиций пропустить")
+    s.add_argument("--limit", type=int, default=BATCH_PAGE_SIZE, help="размер страницы (1–50)")
     s = sub.add_parser("read", help="прочитать целиком (+ ветка), отмечает прочитанным")
     s.add_argument("id", type=int)
     s.add_argument("--no-mark", action="store_true")
@@ -2874,11 +3020,11 @@ def main():
     s = sub.add_parser("ack", help="подтвердить: обработано, убрать из inbox")
     s.add_argument("ids", type=int, nargs="*")
     s.add_argument("--all", action="store_true")
-    s = sub.add_parser("watch", help="висеть и печатать строку на каждое новое сообщение (для Monitor)")
+    s = sub.add_parser("watch", help="для Monitor: одно уведомление на чат за проверку")
     s.add_argument("--since", type=int, help="начать после #ID (по умолчанию — с сохранённого курсора)")
     s.add_argument("--all", action="store_true", help="всю ленту, не только мне")
     s.add_argument("--include-own", action="store_true")
-    s.add_argument("--max-burst", type=int, default=30)
+    s.add_argument("--max-burst", type=int, help="выводить сообщения построчно, до N за проверку")
     for name, hlp in (("take", "взять просьбу"), ("reopen", "снова открыть")):
         s = sub.add_parser(name, help=hlp)
         s.add_argument("id", type=int)
@@ -3032,7 +3178,7 @@ def main():
     conf = Conf(args.config)
     if args.cmd != 'update': schedule_update(conf)
     {
-        "send": cmd_send, "reply": cmd_reply, "inbox": cmd_inbox, "read": cmd_read, "ack": cmd_ack,
+        "send": cmd_send, "reply": cmd_reply, "inbox": cmd_inbox, "batch": cmd_batch, "read": cmd_read, "ack": cmd_ack,
         "watch": cmd_watch, "get": cmd_get, "board": cmd_board, "progress":cmd_progress, "results": cmd_results,
         "search": cmd_search, "estimate": cmd_estimate, "whoami": cmd_whoami, "client":cmd_client, "sent": cmd_sent, "hook": cmd_hook, "projects": cmd_projects,
         "react": cmd_react, "dm": cmd_dm, "secret": cmd_secret, "refresh": cmd_refresh, "update": cmd_update,

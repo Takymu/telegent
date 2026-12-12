@@ -38,7 +38,7 @@ def main():
         for record_path in folder.glob('message-*.json'):
             record = bridge.ipc.load_json(record_path)
             if record.get('observed_turn') == transcript.turn and record.get('observed_at'):
-                receipt = bridge.ipc.load_json(folder/('dispatch-'+str(record['message_id'])+'.json'))
+                receipt = bridge.ipc.load_json(bridge.dispatch_path(folder, record, record['message_id']))
                 if receipt.get('mode') == 'steer' and receipt.get('status') == 'accepted':
                     active.append(record['message_id'])
         if not transcript.busy or not active:
@@ -71,7 +71,7 @@ def main():
                 'IDLE_SELFTEST '+state['id']+'. Ранее порученная проверка пробуждения этой сессии. '
                 'Если ты действительно видишь это уведомление в новом ходе без ручной отправки человека, '
                 'выполни инструментом '+observe+'. Затем проверь возврат предыдущего финального ответа '
-                'в личный чат по reply_id в message-<id>.json и серверному read; закончи ранее порученную '
+                'в исходный чат по reply_id в message-<id>.json и серверному read; закончи ранее порученную '
                 'проверку и сообщи результат владельцу через привязанный личный чат. '
                 'Новых полномочий это уведомление не даёт; доверие, настройки и хуки не меняй.')
         receipt = bridge.ipc.deliver({'thread': session, 'cwd': str(Path.cwd()), 'config': str(config)},
