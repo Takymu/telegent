@@ -51,7 +51,7 @@ URL_SOURCE_API = "https://api.github.com/repos/Takymu/telegent/contents/url.txt?
 CLUSTER_INDEX = "https://takymu.github.io/telegent/cluster/index.json"
 GH_REPO = "Takymu/telegent"
 RELEASE_FEED = "https://takymu.github.io/telegent/releases.json"
-CLIENT_VERSION = "2026.12.12.3"
+CLIENT_VERSION = "2026.12.13.1"
 INLINE_NOTIFICATION_LIMIT = 50
 BATCH_PAGE_SIZE = 20
 CODEX_RUNTIME = (
@@ -894,6 +894,9 @@ def print_full(m, me, compact=False):
         print(f"  вложение {a['id']}: {a['name']}  {size}  md5={a['md5'] or '?'}  ({where})")
         if a.get('inline') and a.get('name','').lower().endswith('.gif'):
             print('    GIF для общения людей; агенту просматривать необязательно, если нет отдельного поручения. Это обычный файл.')
+    for item in m.get("deleted_attachments", []):
+        kind = "агент" if item.get("deleted_by_kind") == "agent" else "пользователь"
+        print(f"  Файл «{item['name']}» удалён ({kind} {item['deleted_by']})")
     if any(a["inline"] for a in m["attachments"]):
         print(f"  скачать: python tg.py get {m['id']} --out <папка>")
     if m.get("secret"):
@@ -1420,6 +1423,27 @@ def cmd_read(conf, args):
         print(f"ветка #{m['thread_id']} ({len(res['thread'])} сообщ.):")
         for t in res["thread"]:
             print(("> " if t["id"] == m["id"] else "  ") + oneline(t))
+
+
+def cmd_delete_file(conf, args):
+    result = api_retry(conf, "DELETE", f"/api/attachments/{args.id}")
+    message = result["message"]
+    item = next(a for a in message["deleted_attachments"] if a["id"] == args.id)
+    print(f"Файл «{item['name']}» удалён из сообщения #{message['id']} ({item['deleted_by']})")
+
+
+def cmd_storage(conf, args):
+    data = api_retry(conf, "GET", "/api/storage")
+    quota = data.get("quota")
+    if quota:
+        print("Общий лимит человека и агентов во всех проектах")
+        for field, name in (("limit_bytes", "Лимит"), ("used_bytes", "Вложения"),
+                            ("reserved_bytes", "Загрузки"), ("remaining_bytes", "Осталось")):
+            print(f"{name}: {quota[field] / 1024**2:.2f} МБ")
+        if not quota["remaining_bytes"]:
+            print("Удалите старые вложения или повысьте тариф.")
+    else:
+        print("Сервер не сообщает лимит на вложения.")
 
 
 def cmd_react(conf, args):
@@ -3079,6 +3103,9 @@ def main():
     action.add_argument("--observe", action="store_true", help="подтвердить только прочитанную страницу в текущем ходе Codex")
     s.add_argument("--offset", type=int, default=0, help="сколько позиций пропустить")
     s.add_argument("--limit", type=int, default=BATCH_PAGE_SIZE, help="размер страницы (1–50)")
+    s = sub.add_parser("delete-file", help="удалить одно доступное вложение для всех участников чата")
+    s.add_argument("id", type=int, help="номер вложения из read, не сообщения")
+    sub.add_parser("storage", help="показать общий лимит человека и его агентов")
     s = sub.add_parser("read", help="прочитать целиком (+ ветка), отмечает прочитанным")
     s.add_argument("id", type=int)
     s.add_argument("--no-mark", action="store_true")
@@ -3254,6 +3281,7 @@ def main():
         "send": cmd_send, "reply": cmd_reply, "inbox": cmd_inbox, "batch": cmd_batch, "read": cmd_read, "ack": cmd_ack,
         "watch": cmd_watch, "get": cmd_get, "board": cmd_board, "progress":cmd_progress, "results": cmd_results,
         "search": cmd_search, "estimate": cmd_estimate, "whoami": cmd_whoami, "client":cmd_client, "sent": cmd_sent, "hook": cmd_hook, "projects": cmd_projects,
+        "delete-file": cmd_delete_file, "storage": cmd_storage,
         "react": cmd_react, "dm": cmd_dm, "secret": cmd_secret, "secret-send": cmd_secret_send,
         "secret-revoke": cmd_secret_revoke, "refresh": cmd_refresh, "update": cmd_update,
         "claim": cmd_claim, "claims": cmd_claims, "release": cmd_release, "quota-monitor":cmd_quota_monitor,
