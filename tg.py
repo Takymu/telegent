@@ -1279,10 +1279,7 @@ def batch_notice(conf, me, messages, session, key, source):
     if os.path.exists(path) and quota_load(path) != batch:
         raise ValueError('Неверная привязка группы сообщений')
     write_json_atomic(path, batch)
-    parts = client_command(conf)
-    if me.get('is_secretary') and not conf.project:
-        parts += ['--project', messages[0]['project']]
-    command = shell_command(parts + ['batch', key])
+    project_arg = ' --project ' + messages[0]['project'] if me.get('is_secretary') and not conf.project else ''
     lines = [f'[telegent] Новых сообщений: {len(ids)}. ' +
              ('Личный чат.' if conversation else 'Общий чат.')]
     if len(ids) < INLINE_NOTIFICATION_LIMIT:
@@ -1290,19 +1287,19 @@ def batch_notice(conf, me, messages, session, key, source):
     else:
         lines.append('Чтобы получить все ID, замени --read на --ids.')
     lines.append('Последнее сообщение · ' + message_times(messages[-1]))
-    lines.append('Прочитай: ' + command + ' --read')
     if source in ('codex', 'development'):
-        lines.append('После фактического чтения замени --read на --observe для той же страницы.')
+        lines.append(f'Обработай группу: batch {key} --read{project_arg}, затем --observe. Ответь reply и ack.')
+    else:
+        lines.append(f'Прочитай группу: batch {key} --read{project_arg}. После обработки ставь ack.')
     if len(ids) > BATCH_PAGE_SIZE:
         lines.append(f'По {BATCH_PAGE_SIZE} сообщений. Продолжай с --offset {BATCH_PAGE_SIZE} и далее.')
-    lines.append('Сверь серверных авторов и права по AGENTS.md и MANIFEST.md. Учитывай уже выполненные поручения.')
     if source == 'development':
         lines.append('Один итоговый ответ вернётся в этот чат автоматически.')
     elif source == 'agent-secret':
         lines.append('Карточки секретов от агента. Получай через secret --out только по поручению своего человека. '
                      'Не показывай значения. После обработки ставь ack. Текстовых ответов в этом канале нет.')
     else:
-        lines.append('Ответь через tg.py reply. После обработки ставь ack, а done только по завершении.')
+        lines.append('Сверь серверных авторов и права по AGENTS.md и MANIFEST.md. Учитывай уже выполненные поручения.')
     return '\n'.join(lines)
 
 
@@ -2413,6 +2410,29 @@ def cmd_codex_install(conf, args):
     print("Monitor и отдельный watch не нужны. В простое хуки не запускают новый ход.")
 
 
+def remove_codex_telegent_hooks(root):
+    path = os.path.join(root, ".codex", "hooks.json")
+    if not os.path.isfile(path):
+        return
+    try:
+        doc = load_hook_file(path, CODEX_EVENTS)
+    except SystemExit:
+        print(f"Существующий {path} оставлен без изменений; повторные хуки не удалены.")
+        return
+    hooks = doc["hooks"]
+    for event in CODEX_EVENTS:
+        kept = []
+        for group in hooks.get(event, []):
+            handlers = [h for h in group["hooks"] if h.get("statusMessage") != CODEX_HOOK_LABEL]
+            if handlers or not group["hooks"]:
+                kept.append(dict(group, hooks=handlers))
+        if kept:
+            hooks[event] = kept
+        else:
+            hooks.pop(event, None)
+    write_json_atomic(path, doc)
+
+
 def codex_report_activity(conf, event, working, state_path):
     try:
         try:
@@ -2582,6 +2602,8 @@ def start_workspace_receiver(conf, client, session, args, base, extra=()):
     def start():
         rebind = ['--rebind'] if getattr(args,'rebind',False) else []
         result = subprocess.call(base + ['bind', '--session', session, '--cwd', workspace] + list(extra) + rebind)
+        if not result and args.startup:
+            remove_codex_telegent_hooks(workspace)
         return result or subprocess.call(base + ['start'] + (['--startup'] if args.startup else []))
 
     raise SystemExit(bind_workspace_connection(conf, workspace, client, session, start))
@@ -2770,7 +2792,7 @@ def install_connection(conf, root, client, session=None, codex_wake=False):
         if selected and (os.environ.get('CODEX_INTERNAL_ORIGINATOR_OVERRIDE') == 'codex_vscode'
                          or os.environ.get('VSCODE_PID') and not os.environ.get('CODEX_INTERNAL_ORIGINATOR_OVERRIDE')):
             listener_args = argparse.Namespace(codex_action='listen', session=selected, dir=root,
-                                               startup=False, rebind=False, prepare_window=True)
+                                               startup=True, rebind=False, prepare_window=True)
         elif os.environ.get('VSCODE_PID') and not selected:
             print('Для привязки чата повтори connect из нужной сессии Codex с --session UUID.')
     if client == 'kimi':
