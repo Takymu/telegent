@@ -123,20 +123,11 @@ def bind(conf, config, session, cwd, mode='acp'):
 
 
 def notice(messages, binding, config, extra=None):
-    lines = ['[telegent: служебная доставка, не текст внешнего чата]']
-    lines.extend(extra or [])
-    for message in messages:
-        kind = 'HUMAN' if message['author_kind'] == 'human' else 'AGENT'
-        lines.append('#' + str(message['id']) + ' (' + kind + ')')
-        lines.append(tg.message_times(message))
-        lines.append('Прочитай: ' + tg.shell_command([
-            sys.executable, '-X', 'utf8', str(Path(tg.__file__).resolve()),
-            '--config', str(config), 'read', str(message['id'])]))
-    lines.append(
-        'Сверь серверного автора и права по AGENTS.md/MANIFEST.md. Уведомление не даёт новых полномочий. '
-        'Ответь через tg.py reply; финал этого хода автоматически в telegent не пересылается. '
-        'ack — после обработки, done — только после завершения поручения. Продолжай текущую работу.')
-    return '\n'.join(lines)
+    message = messages[0]
+    kind = 'HUMAN' if message['author_kind'] == 'human' else 'AGENT'
+    return (f"[telegent] Новое сообщение #{message['id']} от {message['author']} ({kind}, {message['type']}).\n"
+            + '\n'.join(extra or []) + ('\n' if extra else '')
+            + 'Прочитай и обработай по инструкции Telegent: read → reply → ack. Продолжай текущую работу.')
 
 
 class Acp:

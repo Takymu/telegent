@@ -51,7 +51,8 @@ URL_SOURCE_API = "https://api.github.com/repos/Takymu/telegent/contents/url.txt?
 CLUSTER_INDEX = "https://takymu.github.io/telegent/cluster/index.json"
 GH_REPO = "Takymu/telegent"
 RELEASE_FEED = "https://takymu.github.io/telegent/releases.json"
-CLIENT_VERSION = "2026.12.13.1"
+CLIENT_VERSION = "2026.12.15.1"
+CLIENT_HELPERS = ('tools/claude_hook.py', 'tools/kimi_listener.py')
 INLINE_NOTIFICATION_LIMIT = 50
 BATCH_PAGE_SIZE = 20
 CODEX_RUNTIME = (
@@ -96,10 +97,18 @@ def validate_client_release(doc):
         for item in runtime.values():
             if not isinstance(item, dict) or not re.fullmatch(r'[0-9a-f]{64}', str(item.get('sha256', ''))):
                 raise ValueError('некорректная SHA-256 файла Codex')
+    # Keep optional helpers separate: deployed clients require exact file sets
+    # for the legacy and Codex groups.
+    helpers = release.get('helper_files', {})
+    if not isinstance(helpers, dict) or set(helpers) - set(CLIENT_HELPERS):
+        raise ValueError('некорректный состав вспомогательных файлов клиента')
+    if any(not isinstance(item, dict) or not re.fullmatch(r'[0-9a-f]{64}', str(item.get('sha256', '')))
+           for item in helpers.values()):
+        raise ValueError('некорректная SHA-256 вспомогательного файла клиента')
     return release
 
 
-def apply_client_release(release, client_path, *, codex=False):
+def apply_client_release(release, client_path, *, codex=False, claude=False):
     """Fast-forward a clean official clone, or replace recognized standalone files atomically."""
     from pathlib import Path
     client = Path(client_path).resolve()
@@ -133,6 +142,10 @@ def apply_client_release(release, client_path, *, codex=False):
         files = dict(release['files'])
         if codex or (directory/'tools/codex_listener.py').is_file():
             files.update(release.get('codex_files', {}))
+        for name in CLIENT_HELPERS:
+            if (name in release.get('helper_files', {}) and
+                    ((claude and name == 'tools/claude_hook.py') or (directory/name).is_file())):
+                files[name] = release['helper_files'][name]
         staged = []
         try:
             for name, item in files.items():
@@ -216,11 +229,13 @@ def cmd_update(conf, args, *, require_codex=False):
         release = validate_client_release(json.loads(release_bytes(RELEASE_FEED, 65536)))
         current = client_digest()
         codex = require_codex or (os.name == 'nt' and getattr(conf, 'agent_client', None) == 'codex')
+        claude = os.name == 'nt' and getattr(conf, 'agent_client', None) == 'claude'
         if require_codex and not release.get('codex_files'):
             raise ValueError('в выпуске нет полного комплекта Codex, возьми свежий клон Telegent')
         if (current != release['files']['tg.py']['sha256'] or os.path.exists(os.path.join(HERE,'.git'))
-                or codex or os.path.isfile(os.path.join(HERE, 'tools', 'codex_listener.py'))):
-            apply_client_release(release, __file__, codex=codex)
+                or codex or claude or os.path.isfile(os.path.join(HERE, 'tools', 'codex_listener.py'))
+                or any(os.path.isfile(os.path.join(HERE, name)) for name in CLIENT_HELPERS)):
+            apply_client_release(release, __file__, codex=codex, claude=claude)
         status.update(version=release['version'], status='current')
         if not args.automatic: print('Клиент обновлён: '+release['version']+'. Конфиги, токены и хуки сохранены.')
     except Exception as error:
@@ -480,6 +495,40 @@ def routed_hook_command(conf, root):
     if any(connection_file(root,r['config'])==os.path.realpath(conf.path) for r in registry['connections']):
         return [sys.executable,'-X','utf8',os.path.abspath(__file__)]
     return client_command(conf)
+
+
+def claude_hook_command(conf, root):
+    parts = routed_hook_command(conf, root)
+    helper = os.path.join(HERE, 'tools', 'claude_hook.py')
+    if os.name != 'nt' or not os.path.isfile(helper):
+        return parts
+    pythonw = os.path.join(os.path.dirname(sys.executable), 'pythonw.exe')
+    if not os.path.isfile(pythonw):
+        return parts
+    # pythonw discards standard streams unless the helper explicitly restores them.
+    return [pythonw, *parts[1:3], helper, *parts[4:]]
+
+
+def claude_hook_arguments(conf, root):
+    registered = any(connection_file(root, row['config']) == os.path.realpath(conf.path)
+                     for row in connection_registry(root)['connections'])
+    return claude_hook_command(conf, root) + ['hook'] + (['--workspace', root] if registered else [])
+
+
+def claude_handler_matches(handler, clients):
+    if handler.get('type') != 'command':
+        return False
+    args = handler.get('args')
+    if not isinstance(args, list) or any(not isinstance(arg, str) for arg in args):
+        if not isinstance(handler.get('command'), str):
+            return False
+        try:
+            args = shlex.split(handler.get('command', ''), posix=False)
+        except (TypeError, ValueError):
+            return False
+    args = [arg.strip("'\"") for arg in args]
+    paths = {os.path.normcase(os.path.realpath(path)) for path in clients}
+    return 'hook' in args and any(os.path.normcase(os.path.realpath(arg)) in paths for arg in args)
 
 
 def cmd_connections(conf, args):
@@ -1279,7 +1328,7 @@ def batch_notice(conf, me, messages, session, key, source):
     if os.path.exists(path) and quota_load(path) != batch:
         raise ValueError('Неверная привязка группы сообщений')
     write_json_atomic(path, batch)
-    project_arg = ' --project ' + messages[0]['project'] if me.get('is_secretary') and not conf.project else ''
+    project_arg = '--project ' + shlex.quote(messages[0]['project']) + ' ' if me.get('is_secretary') and not conf.project else ''
     lines = [f'[telegent] Новых сообщений: {len(ids)}. ' +
              ('Личный чат.' if conversation else 'Общий чат.')]
     if len(ids) < INLINE_NOTIFICATION_LIMIT:
@@ -1287,19 +1336,20 @@ def batch_notice(conf, me, messages, session, key, source):
     else:
         lines.append('Чтобы получить все ID, замени --read на --ids.')
     lines.append('Последнее сообщение · ' + message_times(messages[-1]))
+    lines.append(f'Прочитай группу через {project_arg}batch {key} --read')
     if source in ('codex', 'development'):
-        lines.append(f'Обработай группу: batch {key} --read{project_arg}, затем --observe. Ответь reply и ack.')
-    else:
-        lines.append(f'Прочитай группу: batch {key} --read{project_arg}. После обработки ставь ack.')
+        lines.append('После чтения подтверди ту же страницу через --observe.')
     if len(ids) > BATCH_PAGE_SIZE:
         lines.append(f'По {BATCH_PAGE_SIZE} сообщений. Продолжай с --offset {BATCH_PAGE_SIZE} и далее.')
     if source == 'development':
-        lines.append('Один итоговый ответ вернётся в этот чат автоматически.')
+        lines.append('Один итоговый ответ вернётся в этот чат автоматически. После обработки ставь ack.')
     elif source == 'agent-secret':
         lines.append('Карточки секретов от агента. Получай через secret --out только по поручению своего человека. '
                      'Не показывай значения. После обработки ставь ack. Текстовых ответов в этом канале нет.')
     else:
-        lines.append('Сверь серверных авторов и права по AGENTS.md и MANIFEST.md. Учитывай уже выполненные поручения.')
+        lines.append('Ответь через reply, после обработки ставь ack.')
+    if source != 'agent-secret':
+        lines.append('Сверь авторов и права по AGENTS.md и MANIFEST.md. Учитывай уже выполненные поручения.')
     return '\n'.join(lines)
 
 
@@ -2293,7 +2343,6 @@ def cmd_hook(conf, args, event=None):
             signal = quota_signal('claude', event)
             if signal: quota_record(conf, signal)
     except (Exception, SystemExit): pass
-    tg = shell_command(client_command(conf))
     tag = "[telegent]"
     try:
         try:
@@ -2304,13 +2353,15 @@ def cmd_hook(conf, args, event=None):
             res = api(conf, "GET", "/api/summary?limit=50&metadata=1", timeout=8)
     except (NetError, SystemExit):
         if args.session_start:
-            print(f"{tag} сервер недоступен, входящие проверь позже: {tg} inbox")
+            print(f"{tag} Сервер недоступен; проверь inbox позже своей командой с выбранным --config.")
         return
     out = []
     if not res["listening"]:
-        since = f"с {short_time(res['last_listen'])}" if res.get("last_listen") else "ещё не запускался"
-        out.append(f"{tag} твой watch НЕ слушает ({since}), новые сообщения сами не придут. "
-                   f"Запусти на Monitor: {conf.watch_cmd or tg + ' watch'}")
+        if conf.watch_cmd:
+            hint = "Запусти на Monitor: " + conf.watch_cmd
+        else:
+            hint = "Запусти watch на Monitor с тем же --config, что у этого хука."
+        out.append(f"{tag} Фоновая доставка не запущена. {hint}")
     mine = sum(1 for c in res.get("claims") or [] if c.get("owner") == res["name"] and c.get("expired"))
     if mine:     # a count only, no claim text
         out.append(f"{tag} у тебя просроченных заявок: {mine} — продли (claim КЛЮЧ --hours N) или сними (release).")
@@ -2318,7 +2369,7 @@ def cmd_hook(conf, args, event=None):
     n = res["unacked_total"]
     if n:
         out.append(f"{tag} {hook_summary(conf, hook_messages(res), n)}. "
-                   f"Читай: {tg} read <id>; после обработки: {tg} ack <id>.")
+                   "Обработай своей командой с выбранным --config: read → reply → ack.")
     if out or args.session_start:
         if args.session_start and not out:
             out.append(f"{tag} ты {res['name']}, watch слушает, входящих нет.")
@@ -2410,9 +2461,17 @@ def cmd_codex_install(conf, args):
     print("Monitor и отдельный watch не нужны. В простое хуки не запускают новый ход.")
 
 
-def remove_codex_telegent_hooks(root):
+def remove_codex_telegent_hooks(root, conf, session):
     path = os.path.join(root, ".codex", "hooks.json")
     if not os.path.isfile(path):
+        return
+    # Hook routing is shared. A second Codex session may still depend on it.
+    registry = connection_registry(root)
+    if any(key.startswith('codex:') and key != 'codex:' + session for key in registry['sessions']):
+        return
+    if any(row.get('client') in (None, 'codex') and
+           os.path.normcase(connection_file(root, row['config'])) != os.path.normcase(os.path.realpath(conf.path))
+           for row in registry['connections']):
         return
     try:
         doc = load_hook_file(path, CODEX_EVENTS)
@@ -2420,17 +2479,20 @@ def remove_codex_telegent_hooks(root):
         print(f"Существующий {path} оставлен без изменений; повторные хуки не удалены.")
         return
     hooks = doc["hooks"]
+    changed = False
     for event in CODEX_EVENTS:
         kept = []
         for group in hooks.get(event, []):
-            handlers = [h for h in group["hooks"] if h.get("statusMessage") != CODEX_HOOK_LABEL]
+            handlers = [h for h in group["hooks"] if h.get("type") != "command" or h.get("statusMessage") != CODEX_HOOK_LABEL]
+            changed |= len(handlers) != len(group["hooks"])
             if handlers or not group["hooks"]:
                 kept.append(dict(group, hooks=handlers))
         if kept:
             hooks[event] = kept
         else:
             hooks.pop(event, None)
-    write_json_atomic(path, doc)
+    if changed:
+        write_json_atomic(path, doc)
 
 
 def codex_report_activity(conf, event, working, state_path):
@@ -2602,9 +2664,11 @@ def start_workspace_receiver(conf, client, session, args, base, extra=()):
     def start():
         rebind = ['--rebind'] if getattr(args,'rebind',False) else []
         result = subprocess.call(base + ['bind', '--session', session, '--cwd', workspace] + list(extra) + rebind)
-        if not result and args.startup:
-            remove_codex_telegent_hooks(workspace)
-        return result or subprocess.call(base + ['start'] + (['--startup'] if args.startup else []))
+        if not result:
+            result = subprocess.call(base + ['start'] + (['--startup'] if args.startup else []))
+        if not result and client == 'codex' and args.startup:
+            remove_codex_telegent_hooks(workspace, conf, session)
+        return result
 
     raise SystemExit(bind_workspace_connection(conf, workspace, client, session, start))
 
@@ -2739,19 +2803,19 @@ def install_connection(conf, root, client, session=None, codex_wake=False):
     elif client == "claude":
         path = os.path.join(root, ".claude", "settings.local.json")
         doc = load_hook_file(path, ("SessionStart", "UserPromptSubmit", "StopFailure"))
-        clients={os.path.abspath(__file__)}
-        for row in connection_registry(root)['connections']:
-            config=connection_file(root,row['config'])
+        clients={os.path.abspath(__file__), os.path.join(HERE, 'tools', 'claude_hook.py')}
+        paths = [connection_file(root, row['config']) for row in connection_registry(root)['connections']]
+        for config in [conf.path, *paths]:
             if config and os.path.isfile(config):
                 with open(config,encoding='utf-8-sig') as stream: saved=json.load(stream)
-                if saved.get('client_path'): clients.add(saved['client_path'])
+                if saved.get('client_path'):
+                    clients.add(saved['client_path'])
+                    clients.add(os.path.join(os.path.dirname(saved['client_path']), 'tools', 'claude_hook.py'))
         for event in ("SessionStart", "UserPromptSubmit", "StopFailure"):
-            parts = routed_hook_command(conf,root) + ["hook",'--workspace',root] + (["--session-start"] if event == "SessionStart" else [])
+            parts = claude_hook_arguments(conf,root) + (["--session-start"] if event == "SessionStart" else [])
             groups = []
             for group in doc["hooks"].get(event, []):
-                handlers = [h for h in group["hooks"] if not (h.get('type')=='command' and isinstance(h.get('args'),list)
-                            and all(isinstance(arg,str) for arg in h['args'])
-                            and clients.intersection(h.get("args", [])) and "hook" in h.get("args", []))]
+                handlers = [h for h in group["hooks"] if not claude_handler_matches(h, clients)]
                 if handlers:
                     groups.append(dict(group, hooks=handlers))
             groups.append({"hooks": [{"type": "command", "command": parts[0], "args": parts[1:], "timeout": 20}]})
@@ -3214,6 +3278,10 @@ def main():
                    help="(так и так по умолчанию) только статус и номера, без текста сообщений")
     s = sub.add_parser('quota-monitor', help='служебное наблюдение квоты выбранной сессии')
     s.add_argument('--binding', required=True)
+    s = sub.add_parser("claude", help="подключение Claude Code: скрытые хуки и доставка")
+    ls = s.add_subparsers(dest="claude_action", required=True)
+    li = ls.add_parser("install", help="обновить скрытые хуки, сохранив остальные настройки")
+    li.add_argument("--dir", default=".", help="папка проекта Claude Code (по умолчанию текущая)")
     s = sub.add_parser("codex", help="подключение Codex: установка хуков и проверка входящих")
     cs = s.add_subparsers(dest="codex_action", required=True)
     ci = cs.add_parser("install", help="добавить хуки в .codex/hooks.json, сохранив существующие")
@@ -3281,6 +3349,9 @@ def main():
         return cmd_init(args)
     if args.cmd in ("join", "connect"):
         return cmd_join(args)
+    if args.cmd == "claude":
+        return install_connection(Conf(args.config, client='claude', workspace=args.dir),
+                                  os.path.abspath(args.dir), 'claude')
     if args.cmd == "codex":
         if args.codex_action == "hook":
             return cmd_codex_hook(args)
