@@ -1,7 +1,8 @@
 {
-  "healthy_at": 1797349266.1737132,
-  "healthy_commit": "bd33a24ab81daa5805b16f2392fff1638d0c4d7c",
+  "healthy_at": 1797396854.4551291,
+  "healthy_commit": "3681f860714ff7bf16e0f0422b783d4cb06b0078",
   "node": "node-b",
-  "target_commit": "bd33a24ab81daa5805b16f2392fff1638d0c4d7c",
+  "peer_url": "https://sync-b.telegent.app",
+  "target_commit": "3681f860714ff7bf16e0f0422b783d4cb06b0078",
   "url": "https://workspace.telegent.app"
 }
