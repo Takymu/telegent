@@ -542,6 +542,8 @@ def service_loop(conf,folder,binding,health,native):
     ready = False
     while not (folder / 'stop').exists():
         try:
+            if stamp() != initial:
+                return  # also reload after a connection error or a locked session
             tg.schedule_update(conf)
             if not ready:
                 validate(conf,binding)

@@ -266,12 +266,18 @@ def reply_sources(conf, session, transcript, folder, me, messages):
             raise RuntimeError('Invalid pending reply receipt')
         if mid in sources or not (transcript.completed.get(turn) or turn == transcript.turn and transcript.busy):
             continue
-        # ack hides an inbox item; it must not erase the explicitly observed reply obligation.
-        # A bounded list query also rechecks visibility without turning an HTTP refusal into success.
-        rows = tg.api_retry(conf, 'GET', '/api/messages?for_me=1&conversation=all&after='+str(mid-1)
-                            +'&before='+str(mid+1)+'&limit=1')['messages']
-        message = next((message for message in rows if message['id'] == mid), None)
-        if not message or message.get('deleted') or not command_authorized(conf, me, message):
+        # An early ack removes the item from the inbox. Resolve its stable ID
+        # directly: after/before are node-local arrival cursors on replicas.
+        # A failed lookup must leave the pending receipt intact for retry.
+        message = tg.api_retry(conf, 'GET', '/api/messages/'+str(mid))['message']
+        if message['id'] != mid:
+            raise RuntimeError('Pending reply source ID mismatch')
+        # GET by ID checks visibility, but a visible project message may be
+        # addressed to somebody else. Preserve the inbox's for_me semantics.
+        recipients = message['to_ids']
+        if (message.get('deleted') or message['type'] in ('status', 'approval')
+                or (recipients and me['id'] not in recipients)
+                or not command_authorized(conf, me, message)):
             record.update(reply_pending=False, reply_unavailable=True)
             ipc.write_receipt(path, record)
             continue

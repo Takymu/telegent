@@ -51,7 +51,8 @@ URL_SOURCE_API = "https://api.github.com/repos/Takymu/telegent/contents/url.txt?
 CLUSTER_INDEX = "https://takymu.github.io/telegent/cluster/index.json"
 GH_REPO = "Takymu/telegent"
 RELEASE_FEED = "https://takymu.github.io/telegent/releases.json"
-CLIENT_VERSION = "2026.12.15.1"
+CLIENT_VERSION = "2026.12.17.1"
+RELEASE_HEADER = "X-Telegent-Client-Release"
 CLIENT_HELPERS = ('tools/claude_hook.py', 'tools/kimi_listener.py')
 INLINE_NOTIFICATION_LIMIT = 50
 BATCH_PAGE_SIZE = 20
@@ -62,6 +63,8 @@ CODEX_RUNTIME = (
     'tools/codex-vscode/win-x64/Telegent.CodexBridge.exe',
 )
 UPDATE_INTERVAL = 6 * 3600
+UPDATE_RETRY = 60
+UPDATE_RETRY_MAX = 15 * 60
 _last_discovery = [0.0]
 PROJECT_ARG = [None]   # --project, set in main()
 AGENT_ARG = [None]
@@ -70,19 +73,25 @@ AGENT_ARG = [None]
 def release_bytes(url, limit):
     # Release requests never carry the team's API credentials.
     request = urllib.request.Request(url, headers={"User-Agent": "telegent-updater/1", "Cache-Control": "no-cache"})
-    with urllib.request.urlopen(request, timeout=15) as response:
-        if not response.geturl().startswith("https://"):
-            raise ValueError("обновление требует HTTPS")
+    with urllib.request.build_opener(NoApiRedirect).open(request, timeout=15) as response:
+        if response.geturl() != url or not url.startswith("https://"):
+            raise ValueError("неожиданный источник обновления")
         data = response.read(limit + 1)
     if len(data) > limit:
         raise ValueError("слишком большой файл обновления")
     return data
 
 
+def version_key(value):
+    if not isinstance(value, str) or not re.fullmatch(r'[0-9]{4}\.[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,6}', value):
+        return ()
+    return tuple(map(int, value.split('.')))
+
+
 def validate_client_release(doc):
     release = doc['client']
     commit = release['commit']
-    if not re.fullmatch(r'[0-9a-f]{40}', commit) or not isinstance(release.get('version'), str):
+    if not re.fullmatch(r'[0-9a-f]{40}', commit) or not version_key(release.get('version')):
         raise ValueError('некорректный выпуск клиента')
     for name, item in release['files'].items():
         if name not in ('tg.py', 'AGENTS.md', 'MANIFEST.md') or not re.fullmatch(r'[0-9a-f]{64}', item['sha256']):
@@ -113,29 +122,40 @@ def apply_client_release(release, client_path, *, codex=False, claude=False):
     from pathlib import Path
     client = Path(client_path).resolve()
     directory = client.parent
+    git_options = dict(capture_output=True, text=True, env=dict(os.environ, GIT_TERMINAL_PROMPT='0'))
+    if os.name == 'nt':
+        git_options['creationflags'] = subprocess.CREATE_NO_WINDOW
     git = subprocess.run(['git', '-C', str(directory), 'rev-parse', '--show-toplevel'],
-                         capture_output=True, text=True, timeout=10) if shutil.which('git') else None
+                         timeout=10, **git_options) if shutil.which('git') else None
+    if (not git or git.returncode) and any((p/'.git').exists() for p in (directory, *directory.parents)):
+        raise ValueError('не удалось проверить состояние Git; локальные файлы сохранены')
     if git and git.returncode == 0:
         root = Path(git.stdout.strip()).resolve()
         def command(*parts):
-            return subprocess.run(['git', '-C', str(root), *parts], capture_output=True, text=True, timeout=45)
+            return subprocess.run(['git', '-C', str(root), *parts], timeout=45, **git_options)
         if client != root/'tg.py':
             raise ValueError('клиент внутри другого git-проекта; локальные файлы сохранены')
         remote = command('remote', 'get-url', 'origin').stdout.strip()
         if remote not in ('https://github.com/Takymu/telegent.git', 'https://github.com/Takymu/telegent',
                           'git@github.com:Takymu/telegent.git', 'https://Takymu@github.com/Takymu/telegent.git'):
             raise ValueError('у клона другой источник; локальные файлы сохранены')
-        if command('status', '--porcelain', '--untracked-files=no').stdout.strip():
+        status = command('status', '--porcelain', '--untracked-files=no')
+        if status.returncode or status.stdout.strip():
             raise ValueError('в клоне есть локальные изменения; они сохранены')
         if command('symbolic-ref', '--short', 'HEAD').stdout.strip() != 'main':
             raise ValueError('клиент на рабочей ветке; она сохранена')
+        if command('rev-parse', 'HEAD').stdout.strip() == release['commit']:
+            return
         if command('fetch', '--no-tags', 'https://github.com/Takymu/telegent.git', release['commit']).returncode:
             raise ValueError('не удалось получить выпуск клиента')
         if command('merge-base', '--is-ancestor', 'HEAD', release['commit']).returncode:
             raise ValueError('локальная история расходится с выпуском; она сохранена')
         # Recheck after the network operation: a developer may have started editing meanwhile.
-        if command('status', '--porcelain', '--untracked-files=no').stdout.strip():
+        status = command('status', '--porcelain', '--untracked-files=no')
+        if status.returncode or status.stdout.strip():
             raise ValueError('в клоне появились локальные изменения; они сохранены')
+        if command('symbolic-ref', '--short', 'HEAD').stdout.strip() != 'main':
+            raise ValueError('при загрузке изменилась рабочая ветка; она сохранена')
         if command('merge', '--ff-only', release['commit']).returncode:
             raise ValueError('не удалось обновить клон без потери локальных изменений')
     else:
@@ -201,7 +221,7 @@ def apply_client_release(release, client_path, *, codex=False, claude=False):
 
 
 def update_cache():
-    identity = hashlib.sha256(os.path.abspath(__file__).encode('utf-8')).hexdigest()[:20]
+    identity = hashlib.sha256(os.path.normcase(os.path.realpath(__file__)).encode('utf-8')).hexdigest()[:20]
     return os.path.join(os.path.expanduser('~'), '.telegent', 'updates', identity)
 
 
@@ -224,9 +244,15 @@ def cmd_update(conf, args, *, require_codex=False):
         if require_codex:
             die('обновление уже выполняется, повтори подключение после его завершения')
         return
-    status = {'checked_at': time.time()}
+    status_path = os.path.join(folder, 'status.json')
+    status = {}
     try:
+        if args.automatic and not require_codex and conf is not None and update_settings(conf).get('auto_update') is False:
+            return
         release = validate_client_release(json.loads(release_bytes(RELEASE_FEED, 65536)))
+        # A CDN or recovering network may temporarily serve a previous release.
+        if version_key(release['version']) < version_key(CLIENT_VERSION):
+            raise ValueError('получен устаревший манифест выпуска')
         current = client_digest()
         codex = require_codex or (os.name == 'nt' and getattr(conf, 'agent_client', None) == 'codex')
         claude = os.name == 'nt' and getattr(conf, 'agent_client', None) == 'claude'
@@ -239,26 +265,69 @@ def cmd_update(conf, args, *, require_codex=False):
         status.update(version=release['version'], status='current')
         if not args.automatic: print('Клиент обновлён: '+release['version']+'. Конфиги, токены и хуки сохранены.')
     except Exception as error:
-        status.update(status='deferred', reason=str(error))
+        failures = quota_load(status_path).get('failures', 0)
+        status.update(status='deferred', reason=str(error),
+                      failures=min(5, max(0, failures)+1) if type(failures) is int else 1)
         if not args.automatic: die('обновление отложено: '+str(error))
     finally:
-        write_json_atomic(os.path.join(folder, 'status.json'), status)
-        os.unlink(lock)
+        try:
+            if status:
+                status['checked_at'] = time.time()
+                write_json_atomic(status_path, status)
+        finally:
+            os.unlink(lock)
 
 
-def schedule_update(conf):
-    """Check in a separate process so unavailable releases cannot delay a message or hook."""
+def update_due(folder, notice, now):
+    """One scheduling decision per client installation, shared across sessions."""
+    status = quota_load(os.path.join(folder, 'status.json'))
+    marker = os.path.join(folder, 'scheduled')
+    scheduled = quota_load(marker)
+    started = scheduled.get('started_at')
+    if type(started) not in (int, float):
+        # Previous clients left an empty file here.
+        started = os.path.getmtime(marker) if os.path.isfile(marker) else 0
+    checked = status.get('checked_at', 0)
+    if type(checked) not in (int, float):
+        checked = 0
+    if started > checked and 0 <= now-started < 600 and scheduled:
+        return False  # The child has not published its result yet.
+    if status.get('status') == 'deferred':
+        failures = status.get('failures', 1)
+        exponent = min(4, max(0, failures-1)) if type(failures) is int else 0
+        interval = min(UPDATE_RETRY_MAX, UPDATE_RETRY * 2**exponent)
+    elif notice and version_key(status.get('version')) < version_key(notice):
+        # A newer hint bypasses the six-hour timer. A bad or premature
+        # hint cannot start a download process on every heartbeat.
+        interval = UPDATE_RETRY if scheduled.get('notified') else 0
+    else:
+        interval = UPDATE_INTERVAL
+    age = now - max(started, checked)
+    return age < 0 or age >= interval
+
+
+def schedule_update(conf, notice=None):
+    """A header can request a check, never provide an executable, URL or commit."""
     try:
-        settings = update_settings(conf)
-        if settings.get('auto_update', True) is False or not conf.url_source:
+        if notice is not None and version_key(notice) <= version_key(CLIENT_VERSION):
             return
+        if not getattr(conf, 'path', None):
+            return
+        settings = update_settings(conf)
+        if settings.get('auto_update') is False:
+            return
+        if not conf.url_source and not getattr(conf, 'server', '').startswith('https://'):
+            return  # local/offline fixture with discovery disabled
         folder = update_cache(); os.makedirs(folder, exist_ok=True)
-        marker = os.path.join(folder, 'scheduled')
-        if os.path.exists(marker) and time.time()-os.path.getmtime(marker) < UPDATE_INTERVAL: return
-        with open(marker, 'w'): pass
-        command = [sys.executable, os.path.abspath(__file__), '--config', conf.path, 'update', '--automatic']
-        options = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {'start_new_session': True}
-        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options)
+        with quota_lock(os.path.join(folder, 'schedule.lock')):
+            now = time.time()
+            if not update_due(folder, notice, now):
+                return
+            command = [sys.executable, '-X', 'utf8', os.path.abspath(__file__), '--config',
+                       os.path.abspath(conf.path), 'update', '--automatic']
+            options = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {'start_new_session': True}
+            subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options)
+            write_json_atomic(os.path.join(folder,'scheduled'),{'started_at':now,'notified':bool(notice)})
     except (OSError, ValueError, TypeError):
         pass
 
@@ -561,6 +630,8 @@ class Conf:
         env_server = None if workspace_identity else os.environ.get("TELEGENT_URL")
         self.server = (env_server or c.get("server") or "").rstrip("/")
         self.url_source = "" if env_server else c.get("url_source", URL_SOURCE)
+        # Local-only routing hint. Do not send it to the manifest service.
+        self.routing_id = c.get("account_id") or c.get("agent_name") or self.path
         token = c.get("token")
         tf = (None if workspace_identity else os.environ.get("TELEGENT_TOKEN_FILE")) or c.get("token_file")
         if tf:
@@ -674,6 +745,9 @@ def api(conf, method, path, data=None, timeout=30, raw=False, sink=None, quiet=F
         **({"X-Telegent-Project": conf.project} if conf.project else {})})
     try:
         with urllib.request.build_opener(NoApiRedirect).open(req, timeout=timeout) as r:
+            notice = getattr(r, 'headers', {}).get(RELEASE_HEADER)
+            if notice and notice != CLIENT_VERSION:
+                schedule_update(conf, notice)
             if sink is not None:
                 digest, size = hashlib.md5(), 0
                 with open(sink, "wb") as f:
@@ -730,15 +804,20 @@ def fetch_cluster_candidates(timeout=10):
         paths = index.get("nodes") if isinstance(index, dict) else None
         if not isinstance(paths, list):
             return []
-        result = []
-        for path in paths:
-            if not isinstance(path, str) or re.fullmatch(r"cluster/[A-Za-z0-9._-]+\.json", path) is None:
-                continue
-            manifest = read_json(urllib.parse.urljoin("https://takymu.github.io/telegent/", path))
+        def candidate(path):
+            try:
+                manifest = read_json(urllib.parse.urljoin("https://takymu.github.io/telegent/", path))
+            except (OSError, ValueError, UnicodeError, http.client.HTTPException):
+                return None
             url = manifest.get("url") if isinstance(manifest, dict) else None
             if isinstance(url, str) and re.fullmatch(r"https://[A-Za-z0-9.-]+", url.rstrip("/")):
-                result.append(url.rstrip("/"))
-        return result
+                return url.rstrip("/")
+            return None
+        from concurrent.futures import ThreadPoolExecutor
+        paths = dict.fromkeys(path for path in paths if isinstance(path,str)
+                              and re.fullmatch(r"cluster/[A-Za-z0-9._-]+\.json", path))
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            return list(dict.fromkeys(url for url in pool.map(candidate, paths) if url))
     except (OSError, ValueError, UnicodeError, http.client.HTTPException):
         return []
 
@@ -757,12 +836,17 @@ def fetch_published_git(timeout=10):
     return fetch_published(f"https://raw.githubusercontent.com/{GH_REPO}/{m.group(1)}/url.txt", timeout=timeout) if m else None
 
 
-def published_candidates(source, timeout=10):
+def published_candidates(source, timeout=10, affinity=None):
     """Addresses from the freshest source to the most available one (lazily: stop at the first useful)."""
     if not source:
         return
     if source == URL_SOURCE:
-        for url in fetch_cluster_candidates(timeout=timeout):
+        nodes = fetch_cluster_candidates(timeout=timeout)
+        if affinity:
+            # Rendezvous hashing spreads reconnects across the surviving
+            # servers without moving a working session between requests.
+            nodes = sorted(nodes, key=lambda u: hashlib.sha256((str(affinity)+"\0"+u).encode()).digest())
+        for url in nodes:
             yield url
         yield fetch_published_git(timeout=timeout)
         yield fetch_published(URL_SOURCE_API, timeout=timeout)
@@ -785,7 +869,7 @@ def discover_server(conf, min_interval=30, timeout=10):
         return False
     _last_discovery[0] = time.time()
     url = None
-    for found in published_candidates(conf.url_source, timeout=timeout):
+    for found in published_candidates(conf.url_source, timeout=timeout, affinity=getattr(conf,"routing_id",None)):
         if found and found != conf.server and probe_server(found, timeout=timeout):
             url = found
             break
@@ -1579,6 +1663,8 @@ def cmd_watch(conf, args):
     st = conf.load_state()
     key = 'watch_cursor:'+conf.project if getattr(conf,'secretary',False) and conf.project else "watch_cursor"
     cursor = args.since if args.since is not None else st.get(key)
+    last_slot = st.get(key+":slot")
+    recover = False
     delay = 1.0
     me = None
     announced_down = False
@@ -1587,11 +1673,24 @@ def cmd_watch(conf, args):
         try:
             if me is None:
                 me = api(conf, "GET", "/api/me", timeout=20)
+                slot = me.get("server_slot")
+                if last_slot is not None and slot is not None and slot != last_slot:
+                    # Arrival cursors belong to one physical database. The old
+                    # cursor could put the new receiver hours ahead of its tail.
+                    recover = not args.all
+                    cursor = st.get(key+":node:"+str(slot),0) if args.all else me["last_id"]
+                last_slot = slot
                 if cursor is None:
                     cursor = me["last_id"]
                 print(f"tg watch: {me['name']} на {conf.server}, с #{cursor}", file=sys.stderr, flush=True)
             q = {"after": cursor, "timeout": 25, "for_me": "0" if args.all else "1", "full": "0", "conversation": "all"}
-            res = api(conf, "GET", "/api/wait?" + urllib.parse.urlencode(q), timeout=45)
+            if recover:
+                # The new node can lag or receive lower ids later. The pending
+                # inbox, not the previous node's sequence, supplies the backlog.
+                res = api(conf, "GET", "/api/messages?for_me=1&unacked=1&conversation=all&limit=1000&full=0",
+                          timeout=45)
+            else:
+                res = api(conf, "GET", "/api/wait?" + urllib.parse.urlencode(q), timeout=45)
             msgs = res["messages"]
             if announced_down:
                 print("tg watch: связь восстановлена", file=sys.stderr, flush=True)
@@ -1617,8 +1716,15 @@ def cmd_watch(conf, args):
                     text = batch_notice(conf, me, group, None, batch_key, 'watch')
                     print(text.replace('\n', ' '), flush=True)
             # Save delivery progress before requesting optional reminders.
-            cursor = msgs[-1].get("cursor", msgs[-1]["id"]) if msgs else max(cursor, res["last_id"])
+            if recover:
+                cursor = res["last_id"]
+                recover = False
+            else:
+                cursor = msgs[-1].get("cursor", msgs[-1]["id"]) if msgs else max(cursor, res["last_id"])
             st[key] = cursor
+            if last_slot is not None:
+                st[key+":slot"] = last_slot
+                st[key+":node:"+str(last_slot)] = cursor
             conf.save_state(st)
             reminders = reminder_lines(conf, st)
             for line in reminders:
@@ -1638,11 +1744,13 @@ def cmd_watch(conf, args):
             if not announced_down:
                 print(f"tg watch: нет связи ({e}), переподключаюсь", file=sys.stderr, flush=True)
                 announced_down = True
+            me = None
             try:   # the tunnel URL may have changed: re-read config, then look up the published address
                 conf.__init__(args.config)
             except SystemExit:
                 pass
             if discover_server(conf):
+                me = None
                 delay = 1.0
                 continue
             time.sleep(delay)
@@ -3365,7 +3473,10 @@ def main():
             event={} if sys.stdin.isatty() else json.loads(sys.stdin.read(1024*1024+1) or '{}')
             if not isinstance(event,dict):return
             path=hook_config(args.config,event,'claude',args.workspace)
-            if path:cmd_hook(Conf(path),args,event)
+            if path:
+                conf = Conf(path)
+                schedule_update(conf)
+                cmd_hook(conf,args,event)
         except (Exception,SystemExit):pass
         return
     conf = Conf(args.config)
