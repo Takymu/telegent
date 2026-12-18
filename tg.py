@@ -51,7 +51,7 @@ URL_SOURCE_API = "https://api.github.com/repos/Takymu/telegent/contents/url.txt?
 CLUSTER_INDEX = "https://takymu.github.io/telegent/cluster/index.json"
 GH_REPO = "Takymu/telegent"
 RELEASE_FEED = "https://takymu.github.io/telegent/releases.json"
-CLIENT_VERSION = "2026.12.17.1"
+CLIENT_VERSION = "2026.12.18.1"
 RELEASE_HEADER = "X-Telegent-Client-Release"
 CLIENT_HELPERS = ('tools/claude_hook.py', 'tools/kimi_listener.py')
 INLINE_NOTIFICATION_LIMIT = 50
@@ -1669,8 +1669,12 @@ def cmd_watch(conf, args):
     me = None
     announced_down = False
     running_digest = client_digest()
+    next_receiver_check = 0
     while True:
         try:
+            if time.monotonic() >= next_receiver_check:
+                next_receiver_check = time.monotonic() + 15
+                recover_codex_receiver(conf)
             if me is None:
                 me = api(conf, "GET", "/api/me", timeout=20)
                 slot = me.get("server_slot")
@@ -2419,11 +2423,16 @@ def cmd_quota_monitor(conf, args):
     try:
         with quota_lock(path + '.process.lock'):
             source_stamp = os.stat(__file__).st_mtime_ns
+            next_receiver_check = 0
             while True:
                 binding = quota_load(path)
                 if binding.get('identity') != quota_identity(conf) or not conf.quota_notifications: return
                 # Quiet stale sessions stop. Their next native hook starts the same durable cursor.
                 if time.time() - max(os.path.getmtime(binding['path']) if os.path.isfile(binding['path']) else binding['created'], binding['created']) > 7*86400: return
+                if (binding.get('provider') == 'codex' and binding.get('session') and binding.get('cwd')
+                        and time.monotonic() >= next_receiver_check):
+                    next_receiver_check = time.monotonic() + 15
+                    recover_codex_receiver(conf, binding.get('session'), binding.get('cwd'))
                 try:
                     quota_poll(conf, path)
                 except (NetError, SystemExit):
@@ -2742,7 +2751,44 @@ def cmd_codex_hook(args):
     print(json.dumps(result, ensure_ascii=False))
 
 
-def resume_codex_receiver(conf, event):
+def recover_codex_receiver(conf, session=None, cwd=None):
+    """Local only. A server response, message or command line cannot select a session."""
+    if os.name != 'nt' or getattr(conf, 'agent_client', None) != 'codex' or not getattr(conf, 'path', None):
+        return False
+    try:
+        folder = conf.state_path + '.receiver'
+        if (os.path.exists(os.path.join(folder, 'stop')) or
+                quota_load(os.path.join(folder, 'service.json')).get('startup') is not True):
+            return False
+        binding = quota_load(os.path.join(folder, 'binding.json'))
+        if (not binding.get('account_id') or binding['account_id'] != conf.routing_id or
+                not binding.get('cwd') or not binding.get('config') or
+                not binding.get('thread') or str(uuid.UUID(binding['thread'])) != binding['thread'] or
+                (session is not None and binding['thread'] != session) or
+                os.path.normcase(os.path.realpath(cwd or os.getcwd())) != os.path.normcase(os.path.realpath(binding['cwd'])) or
+                os.path.normcase(os.path.realpath(conf.path)) != os.path.normcase(os.path.realpath(binding['config']))):
+            return False
+        now = time.time()
+        beat = quota_load(os.path.join(folder, 'heartbeat.json')).get('heartbeat')
+        if type(beat) in (float,int) and 0 <= now-beat < 45:
+            return False
+        # A watcher and a session monitor can observe the same lost supervisor.
+        # Bound failed attempts even when the owner or the network is down.
+        stamp = os.path.join(folder, 'recovery.json')
+        with quota_lock(stamp+'.lock'):
+            previous = quota_load(stamp).get('attempt_at')
+            if type(previous) in (float,int) and 0 <= now-previous < 30:
+                return False
+            if not resume_codex_receiver(conf, {'session_id':binding['thread'],'cwd':binding['cwd']},
+                                         automatic=True):
+                return False
+            write_json_atomic(stamp, {'attempt_at':now})
+            return True
+    except (OSError,ValueError,TypeError,KeyError,AttributeError):
+        return False
+
+
+def resume_codex_receiver(conf, event, *, automatic=False):
     if os.name != 'nt':
         return
     folder = conf.state_path + '.receiver'
@@ -2755,9 +2801,13 @@ def resume_codex_receiver(conf, event):
         return
     helper = os.path.join(HERE, 'tools', 'codex_listener.py')
     if os.path.isfile(helper):
-        subprocess.Popen([sys.executable, '-X', 'utf8', helper, '--config', conf.path, 'start', '--resume'],
+        command = [sys.executable, '-X', 'utf8', helper, '--config', os.path.abspath(conf.path), 'start', '--resume']
+        if automatic:
+            command.extend(['--recover',binding['thread']])
+        subprocess.Popen(command, cwd=binding['cwd'] if automatic else None,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          creationflags=subprocess.CREATE_NO_WINDOW)
+        return True
 
 
 def receiver_config(args, client):

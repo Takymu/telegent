@@ -145,6 +145,10 @@ def agent_step(conf,binding,folder,transcript,deliver=ipc.deliver,health=None):
         candidates.append((message,path,record,attempt))
     held=False
     if candidates:
+        # A long run of ordinary notices must not bury an actionable question
+        # on the last page of the batch. Preserve arrival order within a tier.
+        candidates.sort(key=lambda row:(row[0].get('priority')!='urgent',
+                                        row[0]['type'] not in ('question','request','alert','decision')))
         # Public and private conversations must never share an injected model turn.
         scope=ipc.load_json(folder/'turn-scope.json')
         selected=candidates[0][0].get('conversation_id')
@@ -259,8 +263,10 @@ def supervise(conf,config):
                     child=subprocess.Popen(command(config,'run'),cwd=binding['cwd'],stdin=subprocess.DEVNULL,**options)
                     try:ipc.write_receipt(folder/'supervisor.json',{'pid':os.getpid(),'worker_pid':child.pid,'started_at':time.time()})
                     except OSError:pass
-                    tg.wait_receiver_worker(child,folder)
-                except OSError:pass
+                    result = tg.wait_receiver_worker(child,folder)
+                    if result:
+                        ipc.write_receipt(folder/'worker-exit.json',{'exit_code':result,'time':time.time()})
+                except (OSError,subprocess.TimeoutExpired):pass
                 if (folder/'stop').exists():break
                 time.sleep(delay);delay=min(delay*2,30)
     except OSError:
@@ -292,6 +298,7 @@ def main():
     p=sub.add_parser('bind');p.add_argument('--session',required=True);p.add_argument('--cwd',default=os.getcwd());p.add_argument('--development',action='store_true');p.add_argument('--rebind',action='store_true')
     p.add_argument('--prepare-window',action='store_true')
     p=sub.add_parser('start');p.add_argument('--startup',action='store_true');p.add_argument('--resume',action='store_true')
+    p.add_argument('--recover',metavar='SESSION',help=argparse.SUPPRESS)
     sub.add_parser('run');sub.add_parser('supervise');sub.add_parser('status');sub.add_parser('stop')
     p=sub.add_parser('observe');p.add_argument('id',type=int)
     sub.add_parser('probe');p=sub.add_parser('observe-probe');p.add_argument('nonce')
@@ -310,6 +317,14 @@ def main():
     if not binding:raise RuntimeError('Bind the intended session first')
     if args.action=='start':
         if args.resume and (folder/'stop').exists():return
+        if args.recover:
+            if (not args.resume or args.startup or args.recover!=binding['thread']
+                    or ipc.load_json(folder/'service.json').get('startup') is not True
+                    or binding.get('account_id')!=conf.routing_id
+                    or Path(args.config).resolve()!=Path(binding['config']).resolve()
+                    or Path.cwd().resolve()!=Path(binding['cwd']).resolve()):
+                return
+            session_metadata(args.recover,binding['cwd'])
         key=supervisor_key(binding);running=not unlocked(key)
         if running and not tg.receiver_owns_lock(bridge.session_lock_path(key),args.config):
             parser.exit(1,'Сессия Codex уже занята слушателем; выбери отдельную сессию\n')
