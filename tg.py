@@ -51,7 +51,7 @@ URL_SOURCE_API = "https://api.github.com/repos/Takymu/telegent/contents/url.txt?
 CLUSTER_INDEX = "https://takymu.github.io/telegent/cluster/index.json"
 GH_REPO = "Takymu/telegent"
 RELEASE_FEED = "https://takymu.github.io/telegent/releases.json"
-CLIENT_VERSION = "2026.12.18.1"
+CLIENT_VERSION = "2026.12.19.1"
 RELEASE_HEADER = "X-Telegent-Client-Release"
 CLIENT_HELPERS = ('tools/claude_hook.py', 'tools/kimi_listener.py')
 INLINE_NOTIFICATION_LIMIT = 50
@@ -2859,6 +2859,24 @@ def kimi_vscode_module():
     return module
 
 
+def bound_kimi_session(conf, workspace):
+    """Reuse the receiver identity only for the same configuration and directory."""
+    state = getattr(conf, 'state_path', None)
+    if not state or not conf.path:
+        return None
+    try:
+        with open(os.path.join(state+'.kimi-receiver', 'binding.json'), encoding='utf-8') as stream:
+            binding = json.load(stream)
+        normalize = lambda p: os.path.normcase(os.path.realpath(p))
+        if (isinstance(binding, dict) and isinstance(binding.get('thread'), str)
+                and normalize(binding['cwd']) == normalize(workspace)
+                and normalize(binding['config']) == normalize(conf.path)):
+            return binding['thread']
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
 def cmd_kimi_receiver(conf,args):
     if not conf.path:die('сначала сохрани конфиг подключения в файл')
     helper=os.path.join(HERE,'tools','kimi_listener.py')
@@ -2869,11 +2887,14 @@ def cmd_kimi_receiver(conf,args):
         session=getattr(args,'session',None)
         if not session:
             context=session_context('kimi')
-            session=context[0][1] if context else kimi_workspace_session(os.path.abspath(args.dir))
+            session=context[0][1] if context else (bound_kimi_session(conf,args.dir)
+                                                  or kimi_workspace_session(os.path.abspath(args.dir)))
         if not session:die('не удалось однозначно определить сессию Kimi: открой нужную сессию или укажи --session ID')
         mode=getattr(args,'mode','auto')
         if mode == 'auto':
-            mode = 'vscode' if os.environ.get('VSCODE_PID') else 'acp'
+            # Shell tools and tasks launched on login need not inherit VSCODE_PID.
+            # Resuming the same id in a second process can block the editor.
+            mode = 'vscode'
         return start_workspace_receiver(conf,'kimi',session,args,base,extra=['--mode',mode])
     raise SystemExit(subprocess.call(base+['status' if args.kimi_action=='listener-status' else 'stop']))
 
@@ -3021,7 +3042,7 @@ def install_connection(conf, root, client, session=None, codex_wake=False):
         context = session_context('kimi')
         selected = session or (context[0][1] if context else None)
         if not selected and installed:
-            selected = kimi_workspace_session(root)
+            selected = bound_kimi_session(conf,root) or kimi_workspace_session(root)
         if installed and selected:
             listener_args = argparse.Namespace(kimi_action='listen', session=selected, dir=root,
                                                mode='vscode', startup=os.name == 'nt', rebind=False)
@@ -3460,7 +3481,7 @@ def main():
     ki = ks.add_parser("listen", help="постоянная доставка в выбранную сессию Kimi Code")
     ki.add_argument("--session", help="ID сессии Kimi Code; по умолчанию окружение или единственная сессия этой рабочей папки")
     ki.add_argument("--dir", default=".", help="рабочая папка выбранной сессии")
-    ki.add_argument("--mode", choices=("auto", "vscode", "acp"), default="auto", help="автовыбор; vscode — активная панель, acp — отдельная CLI-сессия")
+    ki.add_argument("--mode", choices=("auto", "vscode", "acp"), default="auto", help="по умолчанию открытая панель VS Code, acp — только для отдельной CLI-сессии")
     ki.add_argument("--startup", action="store_true", help="автозапуск при входе в Windows")
     ks.add_parser("listener-status", help="состояние постоянного слушателя Kimi")
     ks.add_parser("listener-stop", help="остановить постоянного слушателя Kimi")

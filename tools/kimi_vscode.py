@@ -35,6 +35,10 @@ class VscodeSessionError(RuntimeError):
     pass
 
 
+class AmbiguousSession(VscodeError):
+    """Multiple editor hosts claim the same session and workspace."""
+
+
 def bootstrap_path():
     return Path(os.path.expanduser("~")) / ".telegent" / "kimi-vscode.json"
 
@@ -250,30 +254,50 @@ class Vscode:
     def start(self):
         registration = registration_for(self.binding["cwd"])
         base = Path(registration["endpoint"])
-        endpoints = sorted(base.parent.glob(base.name + "-*.json"), key=lambda path: path.stat().st_mtime_ns, reverse=True)
         errors = []
-        matched = False
-        for endpoint in endpoints:
-            document = read_json(endpoint)
-            if document.get("token") != registration.get("token") or document.get("host") != "127.0.0.1":
-                continue
-            matched = True
-            try:
-                self.sock = socket.create_connection(("127.0.0.1", int(document["port"])), timeout=10)
-                self.stream = self.sock.makefile("rwb")
-                result = self.request("bind", timeout=15)
-                if result.get("ready") and result.get("prompt") and result.get("steer"):
-                    return
-            except (OSError, ValueError, KeyError) as error:
-                errors.append(str(error))
-                self.close()
+        selected = None
+        mismatch = None
+        try:
+            for endpoint in sorted(base.parent.glob(base.name + "-*.json")):
+                document = read_json(endpoint)
+                if (not registration.get("token") or document.get("token") != registration["token"]
+                        or document.get("host") != "127.0.0.1"):
+                    continue
+                candidate = Vscode(self.binding, self.prompt_timeout)
                 try:
-                    endpoint.unlink()
-                except OSError:
-                    pass
-        if not matched:
-            raise VscodeWaiting("Kimi bridge ещё не активен: выполни в VS Code Developer: Restart Extension Host и открой привязанную сессию")
-        raise VscodeError("Kimi VS Code bridge endpoint недоступен: " + "; ".join(errors[-3:]))
+                    candidate.sock = socket.create_connection(("127.0.0.1", int(document["port"])), timeout=2)
+                    candidate.stream = candidate.sock.makefile("rwb")
+                    result = candidate.request("bind", timeout=5)
+                    if not (result.get("ready") and result.get("prompt") and result.get("steer")):
+                        continue
+                except VscodeSessionError as error:
+                    mismatch = error
+                    continue
+                except (OSError, ValueError, TypeError, KeyError) as error:
+                    # The editor owns this endpoint file. A transient failure
+                    # or another open workspace is not a request to delete it.
+                    errors.append(type(error).__name__)
+                    continue
+                else:
+                    if selected:
+                        raise AmbiguousSession("Эта сессия Kimi открыта в нескольких окнах VS Code. Оставь её открытой в одном окне.")
+                    selected = candidate
+                finally:
+                    if candidate is not selected:
+                        candidate.close()
+            if selected:
+                self.sock, selected.sock = selected.sock, None
+                self.stream, selected.stream = selected.stream, None
+                self.next_id = selected.next_id
+                return
+            if mismatch:
+                raise mismatch
+            if errors:
+                raise VscodeError("Kimi VS Code bridge недоступен. " + ", ".join(errors[-3:]))
+            raise VscodeWaiting("Kimi bridge ещё не активен. Выполни в VS Code Developer: Restart Extension Host и открой привязанную сессию")
+        finally:
+            if selected:
+                selected.close()
 
     def request(self, method, text=None, timeout=None):
         if self.stream is None:

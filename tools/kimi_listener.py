@@ -33,18 +33,43 @@ class PermissionRequired(AcpError):
 
 
 def session_busy(error):
-    payload = getattr(error, 'payload', None)
-    data = payload.get('data') if isinstance(payload, dict) else None
-    details = data.get('details') if isinstance(data, dict) else None
-    return isinstance(details, str) and 'in use by another Kimi Code for VS Code instance' in details
+    if isinstance(error, getattr(kimi_vscode, 'AmbiguousSession', ())):
+        return True
+    fields = [str(error), getattr(error, 'payload', None)]
+    for _ in range(4):
+        nested = []
+        for value in fields:
+            if isinstance(value, dict):
+                nested.extend(value.get(k) for k in ('code', 'message', 'data', 'details', 'error'))
+            elif isinstance(value, str) and (
+                    value.endswith('session.occupied') or
+                    'session is in use by another kimi code' in value.casefold()):
+                return True
+        fields = nested
+    return False
+
+
+def delivery_binding(binding, folder):
+    """Pre-upgrade listeners sometimes selected ACP from a missing VSCODE_PID."""
+    if binding.get('mode') == 'vscode' or binding.get('dedicated_cli'):
+        return binding
+    try:
+        registration = kimi_vscode.registration_for(binding['cwd'])
+    except kimi_vscode.VscodeWaiting:
+        return binding
+    if kimi_vscode.normalize(registration.get('endpoint', '')) != kimi_vscode.normalize(folder / 'vscode-endpoint'):
+        return binding  # A separate agent may use the same workspace.
+    # Do not open an editor workspace in a second process while its bridge
+    # is restarting. Native bind still checks the exact session and workDir.
+    return dict(binding, mode='vscode')
 
 
 def acp_error_text(error):
     payload = getattr(error, 'payload', None)
     if not isinstance(payload, dict): payload = {}
     if session_busy(error):
-        return ('Сессия уже занята Kimi Code для VS Code. Останови её там или выбери отдельную '
-                'CLI-сессию; активную VS Code-сессию нельзя привязать к ACP-listener.')
+        return ('Сессия уже открыта в другом процессе Kimi. Для VS Code используй '
+                'kimi listen --mode vscode. Для ACP выбери отдельную CLI-сессию.')
     code = payload.get('code')
     message = payload.get('message') or str(error)
     return f'Kimi ACP: ошибка запроса' + (f' (код {code})' if code is not None else '') + f': {message}'
@@ -78,14 +103,14 @@ def validate(conf, binding):
     return me
 
 
-def bind(conf, config, session, cwd, mode='acp'):
+def bind(conf, config, session, cwd, mode='vscode'):
     if not session or len(session) > 300:
         raise RuntimeError('A concrete Kimi session id is required')
     cwd = Path(cwd).resolve()
     if not cwd.is_dir():
         raise RuntimeError('Session workspace does not exist')
-    if mode == 'vscode' and kimi_vscode.prepare(conf, cwd) is None:
-        raise RuntimeError('Kimi Code для VS Code не найден; выбери отдельную CLI-сессию с --mode acp')
+    if mode not in ('acp', 'vscode'):
+        raise RuntimeError('Unknown Kimi delivery mode')
     me = tg.api_retry(conf, 'GET', '/api/me')
     binding = {
         'thread': session,
@@ -105,14 +130,21 @@ def bind(conf, config, session, cwd, mode='acp'):
             binding['broadcast_after_id'] = old['broadcast_after_id']
     else:
         binding['broadcast_after_id'] = me.get('last_id') or 0
-    if old and old != binding:
+    if mode == 'acp':
+        binding['dedicated_cli'] = True
+    identity = ('thread', 'cwd', 'config', 'account_id', 'project_id')
+    same = old and all(old.get(k) == binding[k] for k in identity)
+    if old and (not same or (old['mode']=='vscode' and mode!='vscode')):
         raise RuntimeError('A different explicit binding already exists; left unchanged')
     key = supervisor_key(binding)
-    if not unlocked(key):
-        if old == binding and tg.receiver_owns_lock(runtime_lock(key), config):
-            return old
+    running = not unlocked(key)
+    if running and not (same and tg.receiver_owns_lock(runtime_lock(key), config)):
         raise RuntimeError('Сессия Kimi уже занята слушателем; выбери отдельную сессию')
-    if mode == 'acp':
+    if mode == 'vscode' and kimi_vscode.prepare(conf, cwd) is None:
+        raise RuntimeError('Kimi Code для VS Code не найден. Для отдельной CLI-сессии укажи --mode acp')
+    if old == binding:
+        return old
+    if mode == 'acp' and not running:
         client = Acp(binding)
         try:
             client.start()
@@ -143,8 +175,21 @@ class Acp:
         self.quota_signals = queue.Queue()
         self.response_seen = False
         self.on_turn_start = None
+        self.can_close_session = False
+        self.closing = False
 
     def start(self):
+        # A dedicated CLI binding can outlive an editor restart. Never
+        # attempt session/resume when that exact session is now open in VS Code.
+        editor = kimi_vscode.Vscode(self.binding)
+        try:
+            editor.start()
+        except (kimi_vscode.VscodeWaiting, kimi_vscode.VscodeSessionError):
+            pass
+        else:
+            raise AcpError('session.occupied')
+        finally:
+            editor.close()
         options = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {'start_new_session': True}
         cli = self.binding['kimi_cli']
         executable = shutil.which(cli) or cli
@@ -161,7 +206,7 @@ class Acp:
         self.stderr_reader = threading.Thread(target=self._read_stderr, args=(self.proc.stderr,), daemon=True)
         self.stderr_reader.start()
         try:
-            self.request('initialize', {
+            initialized = self.request('initialize', {
                 'protocolVersion': 1,
                 'clientInfo': {'name': 'telegent-kimi-listener', 'version': '1.0'},
                 'clientCapabilities': {},
@@ -171,6 +216,8 @@ class Acp:
                 'cwd': self.binding['cwd'],
                 'mcpServers': [],
             }, timeout=60)
+            capabilities = (initialized.get('agentCapabilities') or {}).get('sessionCapabilities') or {}
+            self.can_close_session = isinstance(capabilities, dict) and isinstance(capabilities.get('close'), dict)
         except Exception:
             self.close()
             raise
@@ -236,7 +283,7 @@ class Acp:
     def handle_request(self, message):
         if message.get('method') == 'session/update':
             params = message.get('params') or {}
-            if params.get('sessionId') == self.binding['thread']:
+            if not self.closing and params.get('sessionId') == self.binding['thread']:
                 if self.on_turn_start:
                     started, self.on_turn_start = self.on_turn_start, None
                     started()
@@ -248,7 +295,7 @@ class Acp:
         if message['method'] == 'session/request_permission':
             params = message.get('params') or {}
             outcome = {'outcome': 'cancelled'}
-            if params.get('sessionId') == self.binding['thread']:
+            if not self.closing and params.get('sessionId') == self.binding['thread']:
                 # Approve this operation, without persisting an allow-always rule in Kimi.
                 for option in params.get('options') or []:
                     if isinstance(option, dict) and option.get('kind') == 'allow_once' and isinstance(option.get('optionId'), str):
@@ -274,16 +321,29 @@ class Acp:
     def close(self):
         if self.proc is None:
             return
+        self.closing = True
+        if self.can_close_session:
+            self.can_close_session = False
+            try:
+                self.request('session/close', {'sessionId':self.binding['thread']}, timeout=3)
+            except (AcpError, OSError, ValueError):
+                pass  # Older CLI builds can reject close. EOF is still graceful.
         proc, self.proc = self.proc, None
+        # Let the ACP server flush state and release its own session before
+        # terminating a stuck child. Also propagates EOF through CLI wrappers.
         try:
-            proc.terminate()
-            proc.wait(timeout=5)
+            proc.stdin.close()
+            proc.wait(timeout=3)
         except (OSError, subprocess.TimeoutExpired):
             try:
-                proc.kill()
-                proc.wait(timeout=5)
-            except OSError:
-                pass
+                proc.terminate()
+                proc.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
         for thread in (self.reader, self.stderr_reader):
             if thread is not None:
                 thread.join(timeout=2)
@@ -396,6 +456,15 @@ class NativeActivity:
             pass
 
 
+def deliver_prompt(client, binding, text):
+    result = client.prompt(text)
+    if binding.get('mode') == 'vscode' and isinstance(result, dict):
+        # A VS Code preflight error can resolve the promise with "failed".
+        # Older bridges still reported accepted=true in that case.
+        if not result.get('accepted') or result.get('status') not in (None, 'finished'):
+            raise AcpError('Kimi Code не подтвердил выполнение хода')
+
+
 def agent_step(conf, binding, folder, acp_factory=Acp, health=None, native=None):
     if acp_factory is Acp and binding.get('mode') == 'vscode':
         acp_factory = kimi_vscode.Vscode
@@ -464,7 +533,7 @@ def agent_step(conf, binding, folder, acp_factory=Acp, health=None, native=None)
             write_receipt(folder / dispatch, {'status': 'submitting', 'thread': binding['thread'], 'attempt': attempt})
             client.on_turn_start = lambda: tg.report_wake(conf, batch, 'started')
             if health:health.set('working')
-            client.prompt(text)
+            deliver_prompt(client, binding, text)
             client.close()  # Drain native stderr before treating an empty end_turn as delivery.
             if record_quota(conf, client): raise AcpError('Kimi usage allowance exhausted')
             if getattr(client, 'response_seen', False): tg.quota_record(conf, {'provider':'kimi', 'state':'ok'})
@@ -480,7 +549,10 @@ def agent_step(conf, binding, folder, acp_factory=Acp, health=None, native=None)
             held = True
             busy = session_busy(error)
             if load_json(folder / dispatch).get('status') == 'submitting':
-                attention.extend(batch)
+                if busy and getattr(client,'on_turn_start',None) and not getattr(client,'response_seen',False):
+                    write_receipt(folder / dispatch, {'status':'busy','thread':binding['thread'],'attempt':attempt})
+                else:
+                    attention.extend(batch)
         finally:
             if client is not None:
                 client.close()
@@ -494,7 +566,7 @@ def agent_step(conf, binding, folder, acp_factory=Acp, health=None, native=None)
             client.start()
             try:
                 if health:health.set('working')
-                client.prompt('\n'.join(reminders))
+                deliver_prompt(client, binding, '\n'.join(reminders))
             finally:
                 client.close()
             if record_quota(conf, client): raise AcpError('Kimi usage allowance exhausted')
@@ -517,6 +589,7 @@ def agent_step(conf, binding, folder, acp_factory=Acp, health=None, native=None)
         'pid': os.getpid(), 'heartbeat': time.time(), 'thread': binding['thread'],
         'auto_approve': binding.get('mode') != 'vscode',
         'mode': binding.get('mode', 'acp'),
+        **({'detail':acp_error_text(AcpError('session.occupied'))} if busy else {}),
     })
     tg.api_retry(conf, 'GET', '/api/wait?after=' + str(me['last_id']) + '&for_me=1&full=0&timeout=4', timeout=10)
 
@@ -526,6 +599,7 @@ def service(conf):
     binding = load_json(folder / 'binding.json')
     if not binding.get('thread'):
         raise RuntimeError('Bind the intended session first')
+    binding = delivery_binding(binding, folder)
     native = NativeActivity(conf, binding)
     try:
         with tg.ReceiverHeartbeat(conf,binding,folder) as health:
@@ -535,7 +609,7 @@ def service(conf):
 
 
 def service_loop(conf,folder,binding,health,native):
-    sources = [Path(tg.__file__), Path(__file__), Path(kimi_vscode.__file__)]
+    sources = [Path(tg.__file__), Path(__file__), Path(kimi_vscode.__file__), folder/'binding.json']
     stamp = lambda: tuple((path.stat().st_mtime_ns, path.stat().st_size) for path in sources)
     initial = stamp()
     delay = 1
@@ -547,12 +621,14 @@ def service_loop(conf,folder,binding,health,native):
             tg.schedule_update(conf)
             if not ready:
                 validate(conf,binding)
-                client_class = kimi_vscode.Vscode if binding.get('mode') == 'vscode' else Acp
-                client = client_class(binding)
-                try:
-                    client.start()
-                finally:
-                    client.close()
+                # Only test the native channel. An ACP readiness probe would
+                # take the session lock even with an empty inbox.
+                if binding.get('mode') == 'vscode':
+                    client = kimi_vscode.Vscode(binding)
+                    try:
+                        client.start()
+                    finally:
+                        client.close()
                 ready = True
             agent_step(conf, binding, folder, health=health, native=native)
             if stamp() != initial:
@@ -689,7 +765,7 @@ def main():
     p = sub.add_parser('bind')
     p.add_argument('--session', required=True)
     p.add_argument('--cwd', default=os.getcwd())
-    p.add_argument('--mode', dest='bind_mode', choices=('acp', 'vscode'), default='acp')
+    p.add_argument('--mode', dest='bind_mode', choices=('acp', 'vscode'), default='vscode')
     p = sub.add_parser('start')
     p.add_argument('--startup', action='store_true')
     sub.add_parser('run')
