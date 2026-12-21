@@ -35,11 +35,20 @@ function registrationFor(cwd) {
   return nested.length === 1 ? nested[0] : undefined;
 }
 
+function isOpenInWorkspace(session, cwd) {
+  const workDir = session?.session?.workDir;
+  if (!workDir || !cwd || normalize(workDir) !== normalize(cwd)) return false;
+  // Kimi may retain a runtime while its last webview detaches. A hidden tab
+  // still has a subscriber. Older compatible runtimes expose only getSession.
+  const views = session.subscribers;
+  return !Array.isArray(views) || views.length > 0;
+}
+
 function runtimeFor(provider, request) {
   const runtime = provider?.bridgeHandler?.runtime;
   if (!runtime || typeof runtime.getSession !== "function") throw new Error("CAPABILITIES_MISSING");
   const session = runtime.getSession(request.session);
-  if (!session || normalize(session.session?.workDir) !== normalize(request.cwd)) throw new Error("SESSION_NOT_READY");
+  if (!isOpenInWorkspace(session, request.cwd)) throw new Error("SESSION_NOT_READY");
   if (typeof session.prompt !== "function" || typeof session.steer !== "function") throw new Error("CAPABILITIES_MISSING");
   return session;
 }
@@ -54,7 +63,7 @@ async function respond(provider, registration, request) {
     const runtime = provider?.bridgeHandler?.runtime;
     const session = runtime && typeof runtime.getSession === "function" ? runtime.getSession(request.session) : undefined;
     return {
-      ready: Boolean(session) && normalize(session.session?.workDir) === normalize(request.cwd),
+      ready: isOpenInWorkspace(session, request.cwd),
       prompt: typeof session?.prompt === "function",
       steer: typeof session?.steer === "function",
     };

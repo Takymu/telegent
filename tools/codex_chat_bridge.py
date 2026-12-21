@@ -64,6 +64,12 @@ class Transcript:
 def session_transcript(session):
     root = Path(os.environ.get('CODEX_HOME') or Path.home()/'.codex')/'sessions'
     paths = list(root.rglob('*'+session+'*.jsonl'))
+    if len(paths) > 1:
+        try:
+            from desktop_transport import indexed_journal
+            return indexed_journal(session)
+        except (ImportError, OSError, ValueError) as error:
+            raise RuntimeError('Cannot identify the active Codex journal') from error
     if len(paths) != 1:
         raise RuntimeError('Expected one journal for the explicitly selected Codex session')
     return paths[0]

@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 import socket
 import sys
+import tempfile
+import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -13,6 +15,14 @@ import tg
 
 MARKER = "telegent:kimi-client"
 TESTED_KIMI_VERSION = "0.9.3"
+# Official bridge revisions in release order (LF-normalized). Never replace
+# a newer bridge, a local edit, or an unrecognized file in an extension.
+BRIDGE_REVISIONS = (
+    'dc4f5fc44674b6b8d1a6e4c8c61c30916a5c3160a8e97bb2a064650759e2c02f',
+    '3e9369dd925eb7bc2eedf778e8c790fe06a358e54679d06d34b432669f9f49bc',
+)
+_bridge_check = threading.Lock()
+_next_check = 0
 IMPORT = 'import { activateTelegent as __telegentKimiActivate, deactivateTelegent as __telegentKimiDeactivate } from "./telegent-kimi.js"; // ' + MARKER
 
 
@@ -33,6 +43,10 @@ class VscodeWaiting(RuntimeError):
 
 class VscodeSessionError(RuntimeError):
     pass
+
+
+class VscodeSessionNotReady(VscodeSessionError, VscodeWaiting):
+    """The editor is reachable, but the bound chat isn't open there."""
 
 
 class AmbiguousSession(VscodeError):
@@ -133,6 +147,97 @@ def atomic_bytes(path, data):
     if path.exists():
         os.chmod(temporary, path.stat().st_mode)
     os.replace(temporary, path)
+
+
+def bridge_digest(data):
+    return hashlib.sha256(data.replace(b'\r\n', b'\n')).hexdigest()
+
+
+def refresh_installed_bridge():
+    """Upgrade an existing, opted-in integration, never install or repatch one."""
+    settings = bootstrap_path()
+    if not read_json(settings).get('connections'):
+        return 'unregistered'
+    root = extension_root()
+    if root is None:
+        return 'not_installed'
+    target = root / 'dist' / 'telegent-kimi.js'
+    entry = target.with_name('extension.js')
+    if not target.is_file() or target.resolve() != target.absolute() or entry.is_symlink():
+        return 'not_managed'
+    with tg.quota_lock(str(settings) + '.bridge.lock', wait=True):
+        source = Path(__file__).with_name('kimi_vscode_bridge.js').read_bytes()
+        if bridge_digest(source) != BRIDGE_REVISIONS[-1]:
+            return 'unknown_source'
+        original = target.read_bytes()
+        digest = bridge_digest(original)
+        if digest == BRIDGE_REVISIONS[-1]:
+            return 'current'
+        if digest not in BRIDGE_REVISIONS[:-1]:
+            return 'unrecognized'
+        text = entry.read_text(encoding='utf-8')
+        if not all(item in text for item in (IMPORT, '__telegentKimiActivate(', '__telegentKimiDeactivate(')):
+            return 'not_managed'
+        backup = settings.parent / 'kimi-vscode-backups' / ('bridge-' + hashlib.sha256(original).hexdigest() + '.js')
+        if not backup.exists():
+            atomic_bytes(backup, original)
+        if backup.read_bytes() != original:
+            raise OSError('Не удалось проверить резервную копию моста Kimi')
+        fd, tmp = tempfile.mkstemp(prefix='.telegent-bridge-', dir=target.parent)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(source)
+            os.chmod(tmp, target.stat().st_mode)
+            if target.resolve() != target.absolute() or target.read_bytes() != original:
+                raise OSError('Мост Kimi изменился во время обновления')
+            os.replace(tmp, target)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        return 'updated'
+
+
+def check_installed_bridge(binding):
+    """An old updater has no post-install hook. Reconcile on native startup too."""
+    global _next_check
+    if binding.get('mode') != 'vscode' or not binding.get('config'):
+        return
+    with _bridge_check:
+        if time.monotonic() < _next_check:
+            return
+        if read_json(binding['config']).get('auto_update') is False:
+            return
+        try:
+            result = refresh_installed_bridge()
+        except (OSError, ValueError):
+            # A locked file must not interrupt delivery through a working bridge.
+            _next_check = time.monotonic() + 60
+            return
+        _next_check = time.monotonic() + (3600 if result in ('current', 'updated') else 300)
+
+
+def bridge_status(binding):
+    """Report a possible old Extension Host without restarting user sessions."""
+    if binding.get('mode') != 'vscode':
+        return {}
+    try:
+        registration = registration_for(binding['cwd'])
+        base = Path(registration['endpoint'])
+        root = extension_root()
+        if not root:
+            return {}
+        target = root / 'dist' / 'telegent-kimi.js'
+        digest = bridge_digest(target.read_bytes())
+        if digest != BRIDGE_REVISIONS[-1]:
+            return {'bridge': 'outdated' if digest in BRIDGE_REVISIONS else 'unrecognized'}
+        for endpoint in base.parent.glob(base.name + '-*.json'):
+            if (endpoint.stat().st_mtime_ns < target.stat().st_mtime_ns and
+                    read_json(endpoint).get('token') == registration.get('token')):
+                return {'bridge': 'restart_recommended',
+                        'bridge_hint': 'Мост обновлён на диске. Выполни Developer: Restart Extension Host в VS Code после завершения работы.'}
+        return {'bridge': 'current'}
+    except (OSError, KeyError, VscodeWaiting):
+        return {}
 
 
 def install_extension(root):
@@ -253,6 +358,7 @@ class Vscode:
 
     def start(self):
         registration = registration_for(self.binding["cwd"])
+        check_installed_bridge(self.binding)
         base = Path(registration["endpoint"])
         errors = []
         selected = None
@@ -325,7 +431,7 @@ class Vscode:
         if response.get("error"):
             code = str(response["error"])
             if code == 'SESSION_NOT_READY':
-                raise VscodeSessionError("Привязанная сессия Kimi не открыта в этой рабочей папке: открой её или укажи другой --session")
+                raise VscodeSessionNotReady("Открой привязанный диалог Kimi в его рабочей папке VS Code")
             if code == 'CAPABILITIES_MISSING':
                 raise VscodeSessionError("Установленная версия Kimi Code не предоставляет нужные возможности: повтори connect после обновления клиента")
             raise VscodeError("Kimi VS Code delivery failed: " + code)

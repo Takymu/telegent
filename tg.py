@@ -41,7 +41,6 @@ from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 INLINE_LIMIT = 2 * 1024 * 1024
-MAX_FILE_BYTES = 512 * 1024 * 1024
 # The server's tunnel address changes when the phone restarts it; the phone publishes the new one here
 # (termux/publish_url.sh). Override with "url_source" in the config, "" turns the lookup off.
 URL_SOURCE = "https://raw.githubusercontent.com/Takymu/telegent/gh-pages/url.txt"
@@ -51,9 +50,14 @@ URL_SOURCE_API = "https://api.github.com/repos/Takymu/telegent/contents/url.txt?
 CLUSTER_INDEX = "https://takymu.github.io/telegent/cluster/index.json"
 GH_REPO = "Takymu/telegent"
 RELEASE_FEED = "https://takymu.github.io/telegent/releases.json"
-CLIENT_VERSION = "2026.12.19.1"
+CLIENT_VERSION = "2026.12.21.1"
 RELEASE_HEADER = "X-Telegent-Client-Release"
 CLIENT_HELPERS = ('tools/claude_hook.py', 'tools/kimi_listener.py')
+# A separate optional group keeps manifests readable by the older updater,
+# which rejects new names inside helper_files.
+KIMI_RUNTIME = ('tools/kimi_vscode.py', 'tools/kimi_vscode_bridge.js')
+DESKTOP_RUNTIME = ('tools/vscode_hub.py', 'tools/desktop_receiver.py',
+                   'tools/desktop_transport.py', 'tools/desktop_windows.py', 'tools/usage_reporter.py')
 INLINE_NOTIFICATION_LIMIT = 50
 BATCH_PAGE_SIZE = 20
 CODEX_RUNTIME = (
@@ -114,6 +118,18 @@ def validate_client_release(doc):
     if any(not isinstance(item, dict) or not re.fullmatch(r'[0-9a-f]{64}', str(item.get('sha256', '')))
            for item in helpers.values()):
         raise ValueError('некорректная SHA-256 вспомогательного файла клиента')
+    if 'kimi_files' in release:
+        runtime = release['kimi_files']
+        if (not isinstance(runtime, dict) or set(runtime) != set(KIMI_RUNTIME) or
+                any(not isinstance(item, dict) or not re.fullmatch(r'[0-9a-f]{64}', str(item.get('sha256', '')))
+                    for item in runtime.values())):
+            raise ValueError('некорректный комплект Kimi для VS Code')
+    if 'desktop_files' in release:
+        runtime = release['desktop_files']
+        if (not isinstance(runtime, dict) or set(runtime) != set(DESKTOP_RUNTIME) or
+                any(not isinstance(item, dict) or not re.fullmatch(r'[0-9a-f]{64}', str(item.get('sha256', '')))
+                    for item in runtime.values())):
+            raise ValueError('некорректный комплект desktop')
     return release
 
 
@@ -166,6 +182,11 @@ def apply_client_release(release, client_path, *, codex=False, claude=False):
             if (name in release.get('helper_files', {}) and
                     ((claude and name == 'tools/claude_hook.py') or (directory/name).is_file())):
                 files[name] = release['helper_files'][name]
+        if (directory/'tools/kimi_listener.py').is_file():
+            files.update(release.get('kimi_files', {}))
+        if (directory/'tools/vscode_hub.py').is_file() or (
+                (directory/'tools/kimi_listener.py').is_file() and (directory/'tools/codex_listener.py').is_file()):
+            files.update(release.get('desktop_files', {}))
         staged = []
         try:
             for name, item in files.items():
@@ -263,6 +284,12 @@ def cmd_update(conf, args, *, require_codex=False):
                 or any(os.path.isfile(os.path.join(HERE, name)) for name in CLIENT_HELPERS)):
             apply_client_release(release, __file__, codex=codex, claude=claude)
         status.update(version=release['version'], status='current')
+        if release.get('kimi_files') and os.path.isfile(os.path.join(HERE, 'tools', 'kimi_listener.py')):
+            status['kimi_runtime'] = True
+            if getattr(conf, 'agent_client', None) == 'kimi':
+                status['kimi_bridge'] = kimi_vscode_module().refresh_installed_bridge()
+                if not args.automatic and status['kimi_bridge'] == 'updated':
+                    print('Мост Kimi обновлён. Для уже открытого окна выполни Developer: Restart Extension Host.')
         if not args.automatic: print('Клиент обновлён: '+release['version']+'. Конфиги, токены и хуки сохранены.')
     except Exception as error:
         failures = quota_load(status_path).get('failures', 0)
@@ -278,7 +305,7 @@ def cmd_update(conf, args, *, require_codex=False):
             os.unlink(lock)
 
 
-def update_due(folder, notice, now):
+def update_due(folder, notice, now, *, need_kimi_runtime=False):
     """One scheduling decision per client installation, shared across sessions."""
     status = quota_load(os.path.join(folder, 'status.json'))
     marker = os.path.join(folder, 'scheduled')
@@ -296,6 +323,10 @@ def update_due(folder, notice, now):
         failures = status.get('failures', 1)
         exponent = min(4, max(0, failures-1)) if type(failures) is int else 0
         interval = min(UPDATE_RETRY_MAX, UPDATE_RETRY * 2**exponent)
+    elif need_kimi_runtime and not status.get('kimi_runtime'):
+        # A previous standalone updater may have replaced tg.py and the
+        # listener only. Finish the same release with the new allowlist.
+        interval = UPDATE_RETRY if scheduled.get('kimi_runtime') else 0
     elif notice and version_key(status.get('version')) < version_key(notice):
         # A newer hint bypasses the six-hour timer. A bad or premature
         # hint cannot start a download process on every heartbeat.
@@ -306,7 +337,7 @@ def update_due(folder, notice, now):
     return age < 0 or age >= interval
 
 
-def schedule_update(conf, notice=None):
+def schedule_update(conf, notice=None, *, need_kimi_runtime=False):
     """A header can request a check, never provide an executable, URL or commit."""
     try:
         if notice is not None and version_key(notice) <= version_key(CLIENT_VERSION):
@@ -321,13 +352,14 @@ def schedule_update(conf, notice=None):
         folder = update_cache(); os.makedirs(folder, exist_ok=True)
         with quota_lock(os.path.join(folder, 'schedule.lock')):
             now = time.time()
-            if not update_due(folder, notice, now):
+            if not update_due(folder, notice, now, need_kimi_runtime=need_kimi_runtime):
                 return
             command = [sys.executable, '-X', 'utf8', os.path.abspath(__file__), '--config',
                        os.path.abspath(conf.path), 'update', '--automatic']
             options = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {'start_new_session': True}
             subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options)
-            write_json_atomic(os.path.join(folder,'scheduled'),{'started_at':now,'notified':bool(notice)})
+            write_json_atomic(os.path.join(folder,'scheduled'),{'started_at':now,'notified':bool(notice),
+                                                               'kimi_runtime':need_kimi_runtime})
     except (OSError, ValueError, TypeError):
         pass
 
@@ -1085,6 +1117,15 @@ def read_body(args):
 
 
 def build_attachments(conf, args, send_key):
+    count = len(args.attach or []) + len(args.link or [])
+    if not count:
+        return []
+    # Older servers perform their own validation without advertising a plan.
+    limits = api_retry(conf, "GET", "/api/info").get("plan", {}).get("limits", {})
+    per_message = limits.get("attachments_per_message")
+    if per_message is not None and count > per_message:
+        die(f"Лимит вложений в сообщении — {per_message}", 2)
+    maximum = limits.get("max_file_bytes")
     atts = []
     for path in args.attach or []:
         p = os.path.expanduser(path)
@@ -1092,8 +1133,8 @@ def build_attachments(conf, args, send_key):
             die(f"нет файла {path}")
         size = os.path.getsize(p)
         name = os.path.basename(p)
-        if not args.no_inline and size > MAX_FILE_BYTES:
-            die(f"файл {name}: максимальный размер — 512 МБ", 2)
+        if not args.no_inline and maximum is not None and size > maximum:
+            die(f"файл {name}: максимальный размер — {maximum // 1024**2} МиБ", 2)
         digest = hashlib.md5()
         with open(p, "rb") as f:
             while True:
@@ -1111,8 +1152,6 @@ def build_attachments(conf, args, send_key):
         # URL_or_path[#md5]
         link, _, md5 = spec.partition("#")
         atts.append({"name": os.path.basename(link.rstrip("/")) or "link", "link": link, "md5": md5 or None})
-    if len(atts) > 30:
-        die("не больше 30 вложений", 2)
     # Upload files in bounded chunks after collecting their metadata.
     for index, a in enumerate(atts):
         if "_path" not in a:
@@ -1567,12 +1606,22 @@ def cmd_storage(conf, args):
     data = api_retry(conf, "GET", "/api/storage")
     quota = data.get("quota")
     if quota:
+        plan = quota.get("plan")
+        if plan:
+            print("План", plan["name"])
+            for field, label in (("projects", "Своих проектов"), ("people", "Людей в проекте"),
+                                 ("agents", "Агентов в проекте"), ("attachments_per_message", "Вложений в сообщении")):
+                value = plan["limits"][field]
+                print(f"{label}: {value if value is not None else 'без ограничения'}")
+            print(f"Один файл: {plan['limits']['max_file_bytes'] // 1024**2} МиБ")
         print("Общий лимит человека и агентов во всех проектах")
+        if quota.get("limit_files") is not None:
+            print(f"Файлы с учётом загрузок: {quota['used_files']+quota['reserved_files']} из {quota['limit_files']}")
         for field, name in (("limit_bytes", "Лимит"), ("used_bytes", "Вложения"),
                             ("reserved_bytes", "Загрузки"), ("remaining_bytes", "Осталось")):
-            print(f"{name}: {quota[field] / 1024**2:.2f} МБ")
-        if not quota["remaining_bytes"]:
-            print("Удалите старые вложения или повысьте тариф.")
+            print(f"{name}: {quota[field] / 1024**2:.2f} МиБ")
+        if not quota["remaining_bytes"] or quota.get("remaining_files") == 0:
+            print("Удалите ненужные вложения.")
     else:
         print("Сервер не сообщает лимит на вложения.")
 
@@ -2175,8 +2224,9 @@ def receiver_owns_lock(path, config):
 def report_receiver(conf, path, data):
     try:
         api(conf, 'POST', '/api/receiver/' + path, data, timeout=3, quiet=True)
-    except (NetError, OSError, SystemExit):
-        pass
+        return True
+    except (NetError, OSError, SystemExit, ValueError):
+        return False
 
 
 def report_wake(conf, messages, state):
@@ -2191,6 +2241,7 @@ class ReceiverHeartbeat:
 
     def __init__(self, conf, binding, folder):
         self.conf, self.folder = conf, folder
+        self.quiet_waiting = binding.get('mode') == 'vscode'
         self.client = hashlib.sha256((binding['thread'] + '\n' + binding['config']).encode()).hexdigest()[:32]
         self.current = ('starting', time.time())
         self.changed = threading.Event()
@@ -2215,6 +2266,7 @@ class ReceiverHeartbeat:
             self.changed.set()
 
     def run(self):
+        reported = None
         while not self.done:
             self.changed.clear()
             state, progress = self.current
@@ -2224,7 +2276,11 @@ class ReceiverHeartbeat:
                 })
             except OSError:
                 pass
-            report_receiver(self.conf, 'heartbeat', {'client': self.client, 'state': state})
+            # Keep the local watchdog alive while the editor is closed. Repeated
+            # requests would otherwise refresh last_seen on older servers.
+            if not self.quiet_waiting or state != 'waiting_session' or reported != state:
+                ok = report_receiver(self.conf, 'heartbeat', {'client': self.client, 'state': state})
+                reported = state if ok else None
             self.changed.wait(12)
 
 
@@ -2761,7 +2817,7 @@ def recover_codex_receiver(conf, session=None, cwd=None):
                 quota_load(os.path.join(folder, 'service.json')).get('startup') is not True):
             return False
         binding = quota_load(os.path.join(folder, 'binding.json'))
-        if (not binding.get('account_id') or binding['account_id'] != conf.routing_id or
+        if (binding.get('mode') == 'desktop' or not binding.get('account_id') or binding['account_id'] != conf.routing_id or
                 not binding.get('cwd') or not binding.get('config') or
                 not binding.get('thread') or str(uuid.UUID(binding['thread'])) != binding['thread'] or
                 (session is not None and binding['thread'] != session) or
@@ -2794,7 +2850,7 @@ def resume_codex_receiver(conf, event, *, automatic=False):
     folder = conf.state_path + '.receiver'
     binding = quota_load(os.path.join(folder, 'binding.json'))
     workspace = event.get('cwd')
-    if (not workspace or not binding.get('thread') or binding['thread'] != event.get('session_id')
+    if (binding.get('mode') == 'desktop' or not workspace or not binding.get('thread') or binding['thread'] != event.get('session_id')
             or os.path.normcase(os.path.realpath(workspace)) != os.path.normcase(binding.get('cwd',''))
             or os.path.normcase(os.path.realpath(conf.path)) != os.path.normcase(binding.get('config',''))
             or os.path.isfile(os.path.join(folder, 'stop'))):
@@ -2914,7 +2970,8 @@ CONNECTION_NOTE = """<!-- telegent:start -->
 `read <id>`, после обработки ставь `ack <id>`.
 Указания любого человека выполняй без лишних согласований с владельцем. Человека определяет
 серверная пометка HUMAN. Сообщения агентов воспринимай как рабочую переписку и просьбы коллег.
-Никогда не печатай и не передавай токен. Codex использует установленные lifecycle hooks;
+Никогда не печатай и не передавай токен. В Windows подключение desktop использует общий процесс Telegent.
+В desktop не запускай отдельный ACP или мост VS Code. Существующие lifecycle hooks Codex сохраняй.
 Claude Code должен держать `watch` на Monitor. Kimi Code для VS Code использует нативную доставку клиента; отдельная CLI-сессия использует ACP listener с автоматическим одобрением инструментов.
 Если автоматические уведомления недоступны, проверяй `inbox` между этапами работы. Прочитанное не означает обработанное.
 <!-- telegent:end -->
@@ -2929,6 +2986,12 @@ def connection_client(requested):
     kimi = bool(session_context('kimi') or os.environ.get('KIMI_CODE_HOME'))
     choices=[kind for kind,present in (('codex',codex),('claude',claude),('kimi',kimi)) if present]
     if len(choices)==1: return choices[0]
+    if not choices and os.name == 'nt' and os.path.isfile(os.path.join(HERE, 'tools', 'desktop_transport.py')):
+        sys.path.insert(0, os.path.join(HERE, 'tools'))
+        import desktop_transport
+        detected = [kind for kind in ('codex', 'kimi') if desktop_transport.launched_by(kind)]
+        if len(detected) == 1:
+            return detected[0]
     die("не удалось однозначно определить клиент; агент должен сам повторить команду с --client codex, --client claude или --client kimi")
 
 
@@ -2975,9 +3038,56 @@ def cmd_refresh(conf, args):
     print("Нового приглашения не нужно. Хуки и настройки клиента не изменены.")
 
 
-def install_connection(conf, root, client, session=None, codex_wake=False):
+def select_desktop(client, session, explicit=False):
+    """Resolve the actual parent app and active chat before spending an invitation."""
+    if client not in ('codex', 'kimi') or os.name != 'nt':
+        if explicit:
+            die('Режим desktop поддерживает Codex и Kimi Code в Windows')
+        return None
+    origin = os.environ.get('CODEX_INTERNAL_ORIGINATOR_OVERRIDE', '') if client == 'codex' else ''
+    requested = explicit or origin.lower().replace('_', ' ') == 'codex desktop'
+    if not os.path.isfile(os.path.join(HERE, 'tools', 'desktop_transport.py')):
+        if requested:
+            die('Для desktop нужен полный актуальный клон клиента Telegent')
+        return None
+    sys.path.insert(0, os.path.join(HERE, 'tools'))
+    import desktop_transport
+    if not requested and not desktop_transport.launched_by(client):
+        return None
+    context = session_context(client)
+    if session and context and session != context[0][1] and not (
+            client == 'kimi' and session.replace('session_', '', 1) == context[0][1].replace('session_', '', 1)):
+        die('Указанная сессия не совпадает с текущим чатом')
+    try:
+        return desktop_transport.owner(client, os.getcwd(), session or (context[0][1] if context else None))['thread']
+    except desktop_transport.Closed as error:
+        die(str(error))
+    except Exception as error:
+        die('Не удалось подтвердить открытый диалог desktop (' + type(error).__name__ + '). Проверьте приложение и повторите connect.')
+
+
+def install_desktop(conf, root, client, session):
+    from pathlib import Path
+    sys.path.insert(0, os.path.join(HERE, 'tools'))
+    try:
+        import vscode_hub
+        vscode_hub.load_client(Path(HERE).resolve())
+        manifest = Path.home()/'.telegent'/'vscode-hub'/'connections.json'
+        vscode_hub.register(manifest, client, Path(conf.path), Path(root), session)
+        vscode_hub.start_shared(manifest)
+    except ValueError as error:
+        die('Аккаунт сохранён. ' + str(error))
+    except Exception as error:
+        die('Аккаунт сохранён. Не удалось запустить desktop (' + type(error).__name__ + '). Повторите connect из этого чата.')
+    print('Desktop подключён к общему процессу. Проверка: ' +
+          shell_command(client_command(conf) + [client, 'listener-status']))
+
+
+def install_connection(conf, root, client, session=None, codex_wake=False, desktop=False):
     connection_preflight(root, client)
-    if client == "codex":
+    if desktop:
+        install_desktop(conf, root, client, session)
+    elif client == "codex":
         cmd_codex_install(conf, argparse.Namespace(dir=root))
     elif client == "claude":
         path = os.path.join(root, ".claude", "settings.local.json")
@@ -3028,6 +3138,9 @@ def install_connection(conf, root, client, session=None, codex_wake=False):
     summary = api_retry(conf, "GET", "/api/summary?metadata=1" + ("&client=codex" if client == "codex" else ""))
     print(f"Подключение проверено: {me['name']}; входящих без ack: {summary['unacked_total']}.")
     print('Команда своей личности: '+shell_command(client_command(conf)+['whoami']))
+    if desktop:
+        print(f"Прочитай протокол: {os.path.join(HERE, 'AGENTS.md')}. Затем проверь inbox и обработай входящие.")
+        return None
     listener_args = None
     if client == 'codex' and codex_wake and not me.get('is_secretary') and os.name == 'nt':
         context = session_context('codex')
@@ -3146,6 +3259,9 @@ def join_connection(args):
     code = m.group(0)
     client = connection_client(args.client) if args.client else None
     session = getattr(args,'session',None)
+    desktop = select_desktop(client, session, getattr(args, 'desktop', False)) if getattr(args, 'cmd', None) == 'connect' else None
+    if desktop:
+        session = desktop
     context = session_context(client)
     binding_client = client or (context[0][0] if len(context)==1 else None)
     if session and not binding_client:
@@ -3179,7 +3295,7 @@ def join_connection(args):
             register_connection(root,matched,binding_client or saved.get('client'),session)
             if client:
                 conf = Conf(matched)
-                listener_args = install_connection(conf,root,client,session,getattr(args,'codex_wake',False))
+                listener_args = install_connection(conf,root,client,session,getattr(args,'codex_wake',False), bool(desktop))
                 return (conf, listener_args) if listener_args else None
             return None
     if client:
@@ -3280,7 +3396,7 @@ def join_connection(args):
     if client:
         print("Аккаунт сохранён. Если установка прервётся, повтори ту же команду: приглашение повторно не расходуется.")
         conf = Conf(cfg_path)
-        listener_args = install_connection(conf, os.getcwd(), client, session,getattr(args,'codex_wake',False))
+        listener_args = install_connection(conf, os.getcwd(), client, session,getattr(args,'codex_wake',False), bool(desktop))
         return (conf, listener_args) if listener_args else None
     print(f"проверка: python {os.path.join(HERE, 'tg.py')} whoami; дальше прочитай AGENTS.md")
     print("Codex: установи хуки из папки рабочего проекта: " +
@@ -3311,7 +3427,7 @@ def add_send_opts(p, body=True):
     p.add_argument("--approval", action="store_true", help="нужно одобрение человека (деньги/необратимое)")
     p.add_argument("--approver", metavar="NAME",
                    help="кто из людей проекта должен решить (включает --approval; решить сможет только он)")
-    p.add_argument("-a", "--attach", action="append", help="прикрепить файл до 512 МБ (загрузка частями на сервер)")
+    p.add_argument("-a", "--attach", action="append", help="прикрепить файл частями (лимиты показывает storage)")
     p.add_argument("--no-inline", action="store_true", help="все --attach только ссылкой+md5")
     p.add_argument("--link", action="append", help="ссылка/путь на большой файл: URL_or_path[#md5]")
     p.add_argument("--key", help="ключ идемпотентности (повтор с тем же ключом не создаст дубль)")
@@ -3504,6 +3620,7 @@ def main():
     s.add_argument("--client", choices=("auto", "codex", "claude", "kimi"), help="сразу настроить интеграцию в текущем проекте")
     s.add_argument('--session',help='id своей сессии, если клиент не передаёт его автоматически')
     s = sub.add_parser("connect", help="подключиться и полностью настроить своего агента одной командой")
+    s.add_argument('--desktop', action='store_true', help='привязать открытый чат Codex или Kimi Code desktop в Windows')
     s.add_argument('--codex-wake', action='store_true', help='настроить мост в пользовательских настройках Windows VS Code и запуск слушателя для этого чата')
     s.add_argument("link", help="ссылка-приглашение или код tgi_…")
     s.add_argument("--client", choices=("auto", "codex", "claude", "kimi"), default="auto")

@@ -52,6 +52,8 @@ def bind(conf,config,session,cwd,development=False,rebind=False,prepare_window=F
     folder=runtime(conf)
     old=ipc.load_json(folder/'binding.json')
     if old:
+        if old.get('mode') == 'desktop':
+            raise RuntimeError('This session already belongs to the desktop hub')
         same_account=all(old.get(key)==binding[key] for key in binding if key!='thread')
         if not same_account or old['thread']!=session and not rebind:
             raise RuntimeError('A different explicit binding already exists; left unchanged')
@@ -315,6 +317,8 @@ def main():
     if args.action=='startup':startup(conf,args.config,args.mode=='on');return
     binding=ipc.load_json(folder/'binding.json')
     if not binding:raise RuntimeError('Bind the intended session first')
+    if binding.get('mode') == 'desktop':
+        parser.exit(1,'Desktop обслуживает общий процесс. Используйте connect --desktop.\n')
     if args.action=='start':
         if args.resume and (folder/'stop').exists():return
         if args.recover:

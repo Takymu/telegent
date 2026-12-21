@@ -134,7 +134,7 @@ def bind(conf, config, session, cwd, mode='vscode'):
         binding['dedicated_cli'] = True
     identity = ('thread', 'cwd', 'config', 'account_id', 'project_id')
     same = old and all(old.get(k) == binding[k] for k in identity)
-    if old and (not same or (old['mode']=='vscode' and mode!='vscode')):
+    if old and (not same or old['mode']=='desktop' or (old['mode']=='vscode' and mode!='vscode')):
         raise RuntimeError('A different explicit binding already exists; left unchanged')
     key = supervisor_key(binding)
     running = not unlocked(key)
@@ -454,6 +454,7 @@ class NativeActivity:
             tg.api(self.conf, 'POST', '/api/activity', {'state': 'idle', 'client': self.client}, timeout=2)
         except (tg.NetError, SystemExit, OSError, ValueError, TypeError):
             pass
+        self.reported = None
 
 
 def deliver_prompt(client, binding, text):
@@ -610,36 +611,39 @@ def service(conf):
 
 def service_loop(conf,folder,binding,health,native):
     sources = [Path(tg.__file__), Path(__file__), Path(kimi_vscode.__file__), folder/'binding.json']
+    needs_runtime = binding.get('mode') == 'vscode' and not hasattr(kimi_vscode, 'refresh_installed_bridge')
     stamp = lambda: tuple((path.stat().st_mtime_ns, path.stat().st_size) for path in sources)
     initial = stamp()
     delay = 1
-    ready = False
     while not (folder / 'stop').exists():
         try:
             if stamp() != initial:
                 return  # also reload after a connection error or a locked session
-            tg.schedule_update(conf)
-            if not ready:
-                validate(conf,binding)
-                # Only test the native channel. An ACP readiness probe would
-                # take the session lock even with an empty inbox.
-                if binding.get('mode') == 'vscode':
-                    client = kimi_vscode.Vscode(binding)
-                    try:
-                        client.start()
-                    finally:
-                        client.close()
-                ready = True
+            if needs_runtime:
+                tg.schedule_update(conf, need_kimi_runtime=True)
+            else:
+                tg.schedule_update(conf)
+            # A panel can be closed or switched while the extension host and
+            # its socket stay alive. Check the exact session before each poll,
+            # including idle cycles. Never resume an ACP chat for this check.
+            if binding.get('mode') == 'vscode':
+                client = kimi_vscode.Vscode(binding)
+                try:
+                    client.start()
+                finally:
+                    client.close()
+            # agent_step validates the account before fetching its inbox.
             agent_step(conf, binding, folder, health=health, native=native)
             if stamp() != initial:
                 return
             delay = 1
         except (Exception, SystemExit) as error:
-            ready = False
             offline=isinstance(error,(OSError,tg.NetError)) or isinstance(error,SystemExit) and error.code==3
             waiting=isinstance(error,kimi_vscode.VscodeWaiting)
             state='session_busy' if session_busy(error) else 'waiting_session' if waiting else 'reconnecting' if offline else 'needs_attention'
             health.set(state)
+            if waiting and native.reported is True:
+                native.close()
             try:
                 write_receipt(folder / 'status.json', {
                     'status': 'offline' if state == 'reconnecting' else state,
@@ -653,6 +657,8 @@ def service_loop(conf,folder,binding,health,native):
                 conf.__init__(binding['config'])
             except (Exception, SystemExit):
                 pass
+            # Reopening a chat is local and should not wait for a network backoff.
+            delay = min(delay, 4 if waiting else 30)
             time.sleep(delay * random.uniform(.8, 1.2))
             delay = min(delay * 2, 30)
 
@@ -789,7 +795,10 @@ def main():
         print(json.dumps(binding, ensure_ascii=False))
         return
     if args.action == 'status':
-        print(json.dumps(tg.receiver_status(folder), ensure_ascii=False))
+        status = tg.receiver_status(folder)
+        if hasattr(kimi_vscode, 'bridge_status'):
+            status.update(kimi_vscode.bridge_status(load_json(folder / 'binding.json')))
+        print(json.dumps(status, ensure_ascii=False))
         return
     if args.action == 'stop':
         (folder / 'stop').touch()
@@ -800,6 +809,8 @@ def main():
     binding = load_json(folder / 'binding.json')
     if not binding:
         raise RuntimeError('Bind the intended session first')
+    if binding.get('mode') == 'desktop':
+        parser.exit(1, 'Desktop обслуживает общий процесс. Используйте connect --desktop.\n')
     if args.action == 'start':
         key = supervisor_key(binding)
         running = not unlocked(key)
