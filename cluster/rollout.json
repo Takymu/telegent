@@ -1,14 +1,14 @@
 {
-  "target_commit": "9b8724df0d30cc61e357972032ecaf202fc14bc5",
-  "started_at": 1797769957.1690066,
+  "target_commit": "9350294e739d26a15f6e3dabe5722e0653700cf1",
+  "started_at": 1797866625.0278006,
   "nodes": [
     "node-a",
     "node-b"
   ],
   "workspace_ui": {
     "schema": 1,
-    "commit": "9b8724df0d30cc61e357972032ecaf202fc14bc5",
-    "tests": 112,
-    "suites": 36
+    "commit": "9350294e739d26a15f6e3dabe5722e0653700cf1",
+    "tests": 119,
+    "suites": 39
   }
 }
