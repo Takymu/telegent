@@ -19,7 +19,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tg
 import kimi_vscode
-import usage_reporter
+try:
+    import usage_reporter
+except ModuleNotFoundError as error:
+    if error.name != 'usage_reporter':
+        raise
+    usage_reporter = None  # Older standalone updates did not include this helper.
 
 
 class AcpError(RuntimeError):
@@ -415,12 +420,13 @@ class NativeActivity:
         path = self.discover()
         if not path:
             return None
-        if self.reporter is None:
-            self.reporter = usage_reporter.UsageReporter(self.conf, str(path))
-        try:
-            self.reporter.poll()
-        except (tg.NetError, OSError, ValueError, TypeError):
-            pass
+        if usage_reporter is not None:
+            if self.reporter is None:
+                self.reporter = usage_reporter.UsageReporter(self.conf, str(path))
+            try:
+                self.reporter.poll()
+            except (tg.NetError, OSError, ValueError, TypeError):
+                pass
         try:
             with path.open(encoding='utf-8') as stream:
                 stream.seek(self.offset)
@@ -611,13 +617,16 @@ def service(conf):
 
 def service_loop(conf,folder,binding,health,native):
     sources = [Path(tg.__file__), Path(__file__), Path(kimi_vscode.__file__), folder/'binding.json']
+    reporter_path = Path(__file__).with_name('usage_reporter.py')
+    if usage_reporter is not None:
+        sources.append(reporter_path)
     needs_runtime = binding.get('mode') == 'vscode'
     stamp = lambda: tuple((path.stat().st_mtime_ns, path.stat().st_size) for path in sources)
     initial = stamp()
     delay = 1
     while not (folder / 'stop').exists():
         try:
-            if stamp() != initial:
+            if stamp() != initial or (usage_reporter is None and reporter_path.is_file()):
                 return  # also reload after a connection error or a locked session
             if needs_runtime:
                 tg.schedule_update(conf, need_kimi_runtime=True)

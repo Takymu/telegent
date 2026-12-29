@@ -50,7 +50,7 @@ URL_SOURCE_API = "https://api.github.com/repos/Takymu/telegent/contents/url.txt?
 CLUSTER_INDEX = "https://takymu.github.io/telegent/cluster/index.json"
 GH_REPO = "Takymu/telegent"
 RELEASE_FEED = "https://takymu.github.io/telegent/releases.json"
-CLIENT_VERSION = "2026.12.30.1"
+CLIENT_VERSION = "2026.12.30.2"
 RELEASE_HEADER = "X-Telegent-Client-Release"
 CLIENT_HELPERS = ('tools/claude_hook.py', 'tools/kimi_listener.py')
 # A separate optional group keeps manifests readable by the older updater,
@@ -184,6 +184,10 @@ def apply_client_release(release, client_path, *, codex=False, claude=False):
                 files[name] = release['helper_files'][name]
         if (directory/'tools/kimi_listener.py').is_file():
             files.update(release.get('kimi_files', {}))
+            # Usage accounting is also imported by the standalone Kimi worker.
+            reporter = 'tools/usage_reporter.py'
+            if reporter in release.get('desktop_files', {}):
+                files[reporter] = release['desktop_files'][reporter]
         if (directory/'tools/vscode_hub.py').is_file() or (
                 (directory/'tools/kimi_listener.py').is_file() and (directory/'tools/codex_listener.py').is_file()):
             files.update(release.get('desktop_files', {}))
