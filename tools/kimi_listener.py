@@ -611,7 +611,7 @@ def service(conf):
 
 def service_loop(conf,folder,binding,health,native):
     sources = [Path(tg.__file__), Path(__file__), Path(kimi_vscode.__file__), folder/'binding.json']
-    needs_runtime = binding.get('mode') == 'vscode' and not hasattr(kimi_vscode, 'refresh_installed_bridge')
+    needs_runtime = binding.get('mode') == 'vscode'
     stamp = lambda: tuple((path.stat().st_mtime_ns, path.stat().st_size) for path in sources)
     initial = stamp()
     delay = 1
@@ -796,8 +796,16 @@ def main():
         return
     if args.action == 'status':
         status = tg.receiver_status(folder)
+        binding = load_json(folder / 'binding.json')
+        status.update(client_version=tg.CLIENT_VERSION, mode=binding.get('mode'),
+                      auto_update=tg.update_settings(conf).get('auto_update') is not False)
+        update = tg.quota_load(os.path.join(tg.update_cache(), 'status.json'))
+        if update.get('status') in ('current', 'deferred'):
+            status['update'] = update['status']
+        if not binding:
+            status.update(status='unbound', detail='Нет привязки. Запусти kimi listen из нужного диалога.')
         if hasattr(kimi_vscode, 'bridge_status'):
-            status.update(kimi_vscode.bridge_status(load_json(folder / 'binding.json')))
+            status.update(kimi_vscode.bridge_status(binding))
         print(json.dumps(status, ensure_ascii=False))
         return
     if args.action == 'stop':

@@ -50,7 +50,7 @@ URL_SOURCE_API = "https://api.github.com/repos/Takymu/telegent/contents/url.txt?
 CLUSTER_INDEX = "https://takymu.github.io/telegent/cluster/index.json"
 GH_REPO = "Takymu/telegent"
 RELEASE_FEED = "https://takymu.github.io/telegent/releases.json"
-CLIENT_VERSION = "2026.12.27.1"
+CLIENT_VERSION = "2026.12.30.1"
 RELEASE_HEADER = "X-Telegent-Client-Release"
 CLIENT_HELPERS = ('tools/claude_hook.py', 'tools/kimi_listener.py')
 # A separate optional group keeps manifests readable by the older updater,
@@ -331,6 +331,9 @@ def update_due(folder, notice, now, *, need_kimi_runtime=False):
         # A newer hint bypasses the six-hour timer. A bad or premature
         # hint cannot start a download process on every heartbeat.
         interval = UPDATE_RETRY if scheduled.get('notified') else 0
+    elif need_kimi_runtime:
+        # A listener waiting for an editor can go hours without a server hint.
+        interval = min(UPDATE_INTERVAL, 15 * 60)
     else:
         interval = UPDATE_INTERVAL
     age = now - max(started, checked)
@@ -391,13 +394,13 @@ def session_context(client=None, event=None):
     return [(kind, value) for kind, value in pairs if value]
 
 
-def kimi_workspace_session(workspace):
+def kimi_workspace_candidates(workspace):
     executable = os.environ.get('KIMI_CLI') or shutil.which('kimi')
     if not executable:
         return None
     try:
-        result = subprocess.run([executable, 'session', 'list', '--all', '--json'],
-                                capture_output=True, text=True, encoding='utf-8', timeout=8)
+        result = subprocess.run([executable, 'session', 'list', '--cwd', os.path.abspath(workspace), '--json'],
+                                capture_output=True, text=True, encoding='utf-8', timeout=15)
         if result.returncode != 0:
             return None
         rows = json.loads(result.stdout)
@@ -406,10 +409,27 @@ def kimi_workspace_session(workspace):
     if not isinstance(rows, list):
         return None
     root = os.path.normcase(os.path.realpath(workspace))
-    sessions = {row.get('id') for row in rows if isinstance(row, dict) and isinstance(row.get('id'), str)
-                and row.get('id') and not row.get('archived') and row.get('workDir')
-                and os.path.normcase(os.path.realpath(row['workDir'])) == root}
-    return next(iter(sessions)) if len(sessions) == 1 else None
+    sessions = set()
+    for row in rows:
+        if not isinstance(row, dict) or row.get('archived'):
+            continue
+        directory = row.get('workDir') or row.get('cwd')
+        sid = row.get('id')
+        if (isinstance(sid, str) and 0 < len(sid) <= 300 and isinstance(directory, str)
+                and os.path.isabs(directory) and os.path.normcase(os.path.realpath(directory)) == root):
+            sessions.add(sid)
+    return sessions
+
+
+def kimi_workspace_session(workspace, *, probe_editor=True):
+    sessions = kimi_workspace_candidates(workspace) or set()
+    if len(sessions) == 1:
+        return next(iter(sessions))
+    if probe_editor:
+        try:
+            return kimi_vscode_module().only_open_session(workspace, sessions)
+        except (OSError, ImportError, AttributeError, ValueError):
+            return None
 
 
 def connection_root(start=None):
@@ -2929,35 +2949,70 @@ def kimi_vscode_module():
 def bound_kimi_session(conf, workspace):
     """Reuse the receiver identity only for the same configuration and directory."""
     state = getattr(conf, 'state_path', None)
-    if not state or not conf.path:
+    if not conf.path:
         return None
-    try:
-        with open(os.path.join(state+'.kimi-receiver', 'binding.json'), encoding='utf-8') as stream:
-            binding = json.load(stream)
-        normalize = lambda p: os.path.normcase(os.path.realpath(p))
-        if (isinstance(binding, dict) and isinstance(binding.get('thread'), str)
-                and normalize(binding['cwd']) == normalize(workspace)
-                and normalize(binding['config']) == normalize(conf.path)):
+    normalize = lambda p: os.path.normcase(os.path.realpath(p))
+    account = getattr(conf, 'routing_id', None)
+    if account == conf.path:
+        account = None  # Older configs rely on the server check in bind().
+    path = os.path.join(state+'.kimi-receiver', 'binding.json') if state else None
+    if path and os.path.isfile(path):
+        binding = quota_load(path)
+        if (isinstance(binding.get('thread'), str) and binding['thread']
+                and isinstance(binding.get('cwd'), str) and normalize(binding['cwd']) == normalize(workspace)
+                and isinstance(binding.get('config'), str) and normalize(binding['config']) == normalize(conf.path)
+                and (not account or not binding.get('account_id') or account == binding['account_id'])):
             return binding['thread']
-    except (OSError, KeyError, TypeError, ValueError):
-        pass
-    return None
+        return None
+    # A missing local worker directory need not erase the registry's explicit association.
+    if not account:
+        return None
+    root = os.path.realpath(workspace)
+    registry = connection_registry(root)
+    paths = {r['config'] for r in registry['connections']
+             if r.get('client') == 'kimi' and r.get('account_id') == account
+             and normalize(connection_file(root, r['config'])) == normalize(conf.path)}
+    sessions = {name[5:] for name, cfg in registry['sessions'].items()
+                if cfg in paths and name.startswith('kimi:') and name[5:]}
+    return next(iter(sessions)) if len(sessions) == 1 else None
 
 
 def cmd_kimi_receiver(conf,args):
     if not conf.path:die('сначала сохрани конфиг подключения в файл')
+    if args.kimi_action in ('listen', 'listener-status'):
+        # These commands return from main before its normal update scheduling.
+        schedule_update(conf, need_kimi_runtime=True)
     helper=os.path.join(HERE,'tools','kimi_listener.py')
     if not os.path.isfile(helper):
         die('для мгновенного пробуждения нужен полный клон: git clone https://github.com/Takymu/telegent; затем запусти telegent/tg.py kimi listen из рабочего проекта')
     base=[sys.executable,'-X','utf8',helper,'--config',conf.path]
     if args.kimi_action=='listen':
         session=getattr(args,'session',None)
+        mode=getattr(args,'mode','auto')
+        if args.dir == '.':
+            root = connection_root()
+            if root:
+                root = os.path.realpath(root)
+                try:
+                    relative = os.path.relpath(conf.path, root).replace('\\', '/')
+                except ValueError:
+                    relative = None
+                if connection_file(root, relative):
+                    args.dir = root
+        if mode in ('auto', 'desktop'):
+            desktop = select_desktop('kimi', session, explicit=mode=='desktop', workspace=args.dir)
+            if desktop:
+                root = os.path.abspath(args.dir)
+                def start_desktop():
+                    install_desktop(conf, root, 'kimi', desktop)
+                    return 0
+                return bind_workspace_connection(conf, root, 'kimi', desktop, start_desktop)
         if not session:
             context=session_context('kimi')
-            session=context[0][1] if context else (bound_kimi_session(conf,args.dir)
-                                                  or kimi_workspace_session(os.path.abspath(args.dir)))
-        if not session:die('не удалось однозначно определить сессию Kimi: открой нужную сессию или укажи --session ID')
-        mode=getattr(args,'mode','auto')
+            session = context[0][1] if context else bound_kimi_session(conf, args.dir)
+            if not session:
+                session = kimi_workspace_session(os.path.abspath(args.dir), probe_editor=mode!='acp')
+        if not session:die('не удалось однозначно определить сессию Kimi: оставь один нужный чат открытым в этой папке или укажи --session ID. Для отдельного приложения Windows выбери --mode desktop.')
         if mode == 'auto':
             # Shell tools and tasks launched on login need not inherit VSCODE_PID.
             # Resuming the same id in a second process can block the editor.
@@ -3049,7 +3104,7 @@ def cmd_refresh(conf, args):
     print("Нового приглашения не нужно. Хуки и настройки клиента не изменены.")
 
 
-def select_desktop(client, session, explicit=False):
+def select_desktop(client, session, explicit=False, workspace=None):
     """Resolve the actual parent app and active chat before spending an invitation."""
     if client not in ('codex', 'kimi') or os.name != 'nt':
         if explicit:
@@ -3070,7 +3125,8 @@ def select_desktop(client, session, explicit=False):
             client == 'kimi' and session.replace('session_', '', 1) == context[0][1].replace('session_', '', 1)):
         die('Указанная сессия не совпадает с текущим чатом')
     try:
-        return desktop_transport.owner(client, os.getcwd(), session or (context[0][1] if context else None))['thread']
+        root = os.path.abspath(workspace) if workspace else os.getcwd()
+        return desktop_transport.owner(client, root, session or (context[0][1] if context else None))['thread']
     except desktop_transport.Closed as error:
         die(str(error))
     except Exception as error:
@@ -3133,7 +3189,7 @@ def install_connection(conf, root, client, session=None, codex_wake=False, deskt
                 if installed.get('changed', True):
                     print('Клиент telegent для Kimi подключён к Kimi Code для VS Code. После запуска listener перезапусти Extension Host штатной командой Developer: Restart Extension Host.')
                 else:
-                    print('Интеграция Kimi Code для VS Code уже актуальна; перезапуск Extension Host не требуется.')
+                    print('Интеграция Kimi Code установлена. Открой привязанный диалог. Готовность подключения покажет kimi listener-status.')
             else:
                 print('Kimi Code для VS Code не найден: для отдельной CLI-сессии запусти ACP listener по протоколу.')
         except Exception as error:
@@ -3608,7 +3664,7 @@ def main():
     ki = ks.add_parser("listen", help="постоянная доставка в выбранную сессию Kimi Code")
     ki.add_argument("--session", help="ID сессии Kimi Code; по умолчанию окружение или единственная сессия этой рабочей папки")
     ki.add_argument("--dir", default=".", help="рабочая папка выбранной сессии")
-    ki.add_argument("--mode", choices=("auto", "vscode", "acp"), default="auto", help="по умолчанию открытая панель VS Code, acp — только для отдельной CLI-сессии")
+    ki.add_argument("--mode", choices=("auto", "vscode", "desktop", "acp"), default="auto", help="автоматически распознать приложение Windows или панель VS Code, acp — только для отдельной CLI-сессии")
     ki.add_argument("--startup", action="store_true", help="автозапуск при входе в Windows")
     ks.add_parser("listener-status", help="состояние постоянного слушателя Kimi")
     ks.add_parser("listener-stop", help="остановить постоянного слушателя Kimi")

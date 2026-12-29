@@ -4,6 +4,7 @@ import path from "node:path";
 import net from "node:net";
 
 let active = null;
+let watcher = null;
 
 function normalize(value) {
   const resolved = path.resolve(value || "");
@@ -59,6 +60,23 @@ function authorized(registration, request) {
 
 async function respond(provider, registration, request) {
   if (!authorized(registration, request)) throw new Error("UNAUTHORIZED");
+  if (request.method === "current") {
+    // Only an attached view can identify a missing session. Never expose a list,
+    // chat titles, messages, or a retained runtime from another workspace.
+    if (!request.cwd || normalize(registration.cwd) !== normalize(request.cwd)) throw new Error("UNAUTHORIZED");
+    const runtime = provider?.bridgeHandler?.runtime;
+    const views = runtime?.sessions instanceof Map ? runtime.sessions : runtime?.activeSessions;
+    if (!(views instanceof Map)) throw new Error("CAPABILITIES_MISSING");
+    let session = null;
+    for (const [id, view] of views) {
+      if (typeof id !== "string" || !id || !Array.isArray(view?.subscribers) || !view.subscribers.length ||
+          !isOpenInWorkspace(view, request.cwd) || runtime.getSession(id) !== view ||
+          typeof view.prompt !== "function" || typeof view.steer !== "function") continue;
+      if (session !== null) return { ambiguous: true };
+      session = id;
+    }
+    return { session };
+  }
   if (request.method === "status") {
     const runtime = provider?.bridgeHandler?.runtime;
     const session = runtime && typeof runtime.getSession === "function" ? runtime.getSession(request.session) : undefined;
@@ -98,18 +116,20 @@ function writeEndpoint(registration, port) {
   fs.renameSync(temporary, file);
 }
 
-export async function activateTelegent(provider, context, cwd, log) {
-  if (active) return;
+async function reconcile(provider, cwd, log, owner) {
+  if (watcher !== owner) return;
   const registration = registrationFor(cwd);
-  if (!registration) {
-    log("telegent client for Kimi: no registration matches this VS Code workspace");
+  if (active) {
+    if (!registration || registration.token !== active.token || endpointName(registration) !== active.endpoint) {
+      await closeBridge();
+    } else if (!fs.existsSync(active.endpoint)) {
+      writeEndpoint(registration, active.server.address().port);
+    }
     return;
   }
+  if (!registration) return;
   const runtime = provider?.bridgeHandler?.runtime;
-  if (!runtime || typeof runtime.getSession !== "function") {
-    log("telegent client for Kimi: active session capabilities are unavailable");
-    return;
-  }
+  if (!runtime || typeof runtime.getSession !== "function") return;
   const endpoint = endpointName(registration);
   const server = net.createServer((socket) => {
     let buffer = "";
@@ -126,6 +146,7 @@ export async function activateTelegent(provider, context, cwd, log) {
           let request;
           try {
             request = JSON.parse(line);
+            if (active?.server !== server) throw new Error("UNAUTHORIZED");
             const result = await respond(provider, registration, request);
             socket.write(JSON.stringify({ id: request.id, result }) + "\n");
           } catch (error) {
@@ -142,13 +163,45 @@ export async function activateTelegent(provider, context, cwd, log) {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);
   });
-  active = { server, endpoint };
-  writeEndpoint(registration, server.address().port);
-  context.subscriptions.push({ dispose: () => { void deactivateTelegent(); } });
+  if (watcher !== owner) {
+    server.close();
+    return;
+  }
+  active = { server, endpoint, token: registration.token };
+  try {
+    writeEndpoint(registration, server.address().port);
+  } catch (error) {
+    await closeBridge();
+    throw error;
+  }
   log("telegent client for Kimi: native VS Code delivery is ready");
 }
 
-export async function deactivateTelegent() {
+export async function activateTelegent(provider, context, cwd, log) {
+  if (watcher || !cwd) return;
+  // The host can load before a project is connected or the panel is ready.
+  const owner = { running: false };
+  watcher = owner;
+  const check = async () => {
+    if (owner.running || watcher !== owner) return;
+    owner.running = true;
+    try {
+      await reconcile(provider, cwd, log, owner);
+    } catch {
+      log("telegent client for Kimi: retrying the local connection");
+    } finally {
+      owner.running = false;
+    }
+  };
+  owner.timer = setInterval(check, 5000);
+  owner.timer.unref?.();
+  context.subscriptions.push({ dispose: () => {
+    if (watcher === owner) void deactivateTelegent();
+  } });
+  await check();
+}
+
+async function closeBridge() {
   const current = active;
   active = null;
   if (!current) return;
@@ -156,4 +209,10 @@ export async function deactivateTelegent() {
     fs.unlinkSync(current.endpoint);
   } catch {}
   await new Promise((resolve) => current.server.close(resolve));
+}
+
+export async function deactivateTelegent() {
+  if (watcher) clearInterval(watcher.timer);
+  watcher = null;
+  await closeBridge();
 }

@@ -52,7 +52,7 @@ def enroll(kind, config):
         if binding.get('mode') != 'vscode' or binding.get('dedicated_cli'):
             raise ValueError('Only native Kimi sessions may join the hub')
         registration = kimi.kimi_vscode.registration_for(binding['cwd'])
-        if Path(registration['endpoint']).resolve() != folder.resolve() / 'vscode-endpoint':
+        if not kimi.kimi_vscode.registered_receiver(registration, folder):
             raise ValueError('Registration belongs to a different receiver')
     elif not tg.quota_load(config).get('codex_vscode_bridge_dir'):
         raise ValueError('VS Code ownership probe is required')
@@ -438,11 +438,11 @@ def run(manifest):
                     receivers=[s.copy() for s in status]))
                 if time.monotonic() >= next_check:
                     next_check = time.monotonic() + 60
-                    for row in rows:
+                    for row in sorted(rows, key=lambda item: item['kind'] != 'kimi'):
                         try:
                             conf = tg.Conf(row['config'])
                             if tg.update_settings(conf).get('auto_update', True):
-                                tg.schedule_update(conf)
+                                tg.schedule_update(conf, need_kimi_runtime=row["kind"] == "kimi")
                                 break
                         except (Exception, SystemExit):
                             continue

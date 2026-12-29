@@ -20,6 +20,7 @@ TESTED_KIMI_VERSION = "0.9.3"
 BRIDGE_REVISIONS = (
     'dc4f5fc44674b6b8d1a6e4c8c61c30916a5c3160a8e97bb2a064650759e2c02f',
     '3e9369dd925eb7bc2eedf778e8c790fe06a358e54679d06d34b432669f9f49bc',
+    '1b86b2a33eaf225a56a89e51aa8a28e2632bd5532d51f165ea82ddfb33e1f44b',
 )
 _bridge_check = threading.Lock()
 _next_check = 0
@@ -78,8 +79,10 @@ def extension_root(explicit=None):
         for folder in (".vscode/extensions", ".vscode-insiders/extensions", ".vscode-oss/extensions"):
             root = home / folder
             if root.is_dir():
+                removed = read_json(root / ".obsolete")
                 candidates.extend(path for pattern in ("moonshot-ai.kimi-code-*", "takumy.kimi-code-messages-fixed-*")
-                                  for path in root.glob(pattern) if path.is_dir())
+                                  for path in root.glob(pattern) if path.is_dir()
+                                  and not (isinstance(removed, dict) and removed.get(path.name)))
     found = []
     supported = {("moonshot-ai", "kimi-code"), ("takumy", "kimi-code-messages-fixed")}
     for path in candidates:
@@ -91,10 +94,10 @@ def extension_root(explicit=None):
             except OSError:
                 continue
             priority = 1 if identity == ("takumy", "kimi-code-messages-fixed") else 0
-            found.append((priority, stamp, path, manifest))
+            found.append((priority, version_key(manifest.get("version", "")), stamp, path))
     if not found:
         return None
-    return max(found, key=lambda row: (row[0], row[1]))[2]
+    return max(found, key=lambda row: row[:3])[3]
 
 
 def patch_source(text, version):
@@ -222,21 +225,23 @@ def bridge_status(binding):
         return {}
     try:
         registration = registration_for(binding['cwd'])
-        base = Path(registration['endpoint'])
         root = extension_root()
         if not root:
-            return {}
+            return {'bridge':'not_installed','bridge_hint':'Не найдено расширение Kimi Code для VS Code. Для приложения Windows используй kimi listen --mode desktop.'}
         target = root / 'dist' / 'telegent-kimi.js'
+        if not target.is_file() or MARKER not in (root/'dist'/'extension.js').read_text(encoding='utf-8'):
+            return {'bridge':'not_managed','bridge_hint':'В установленной версии расширения нет интеграции. Повтори kimi listen из исходного чата.'}
         digest = bridge_digest(target.read_bytes())
         if digest != BRIDGE_REVISIONS[-1]:
             return {'bridge': 'outdated' if digest in BRIDGE_REVISIONS else 'unrecognized'}
-        for endpoint in base.parent.glob(base.name + '-*.json'):
-            if (endpoint.stat().st_mtime_ns < target.stat().st_mtime_ns and
-                    read_json(endpoint).get('token') == registration.get('token')):
-                return {'bridge': 'restart_recommended',
-                        'bridge_hint': 'Мост обновлён на диске. Выполни Developer: Restart Extension Host в VS Code после завершения работы.'}
+        stamps = [endpoint.stat().st_mtime_ns for base in receiver_paths(registration)
+                  for endpoint in base.parent.glob(base.name + '-*.json')
+                  if read_json(endpoint).get('token') == registration.get('token')]
+        if stamps and max(stamps) < target.stat().st_mtime_ns:
+            return {'bridge': 'restart_recommended',
+                    'bridge_hint': 'Мост обновлён на диске. Выполни Developer: Restart Extension Host в VS Code после завершения работы.'}
         return {'bridge': 'current'}
-    except (OSError, KeyError, VscodeWaiting):
+    except (OSError, KeyError, ValueError, TypeError, VscodeWaiting):
         return {}
 
 
@@ -303,7 +308,14 @@ def register(conf, cwd):
         if current is None:
             current = {"cwd": cwd, "token": hashlib.sha256(os.urandom(32)).hexdigest()}
             rows.append(current)
-        current["endpoint"] = str(endpoint)
+        # A running Extension Host still advertises at the first path. Do not
+        # displace it when another account joins the same workspace.
+        if not current.get("endpoint"):
+            current["endpoint"] = str(endpoint)
+        if normalize(current["endpoint"]) != normalize(endpoint):
+            aliases = current.setdefault("receivers", [])
+            if str(endpoint) not in aliases:
+                aliases.append(str(endpoint))
         tg.write_json_atomic(str(path), {"version": 1, "connections": rows})
     return current
 
@@ -347,6 +359,84 @@ def registration_for(cwd):
     raise VscodeWaiting("Регистрация Kimi VS Code не найдена: повтори connect из рабочей папки проекта")
 
 
+def receiver_paths(row):
+    yield Path(row["endpoint"])
+    for path in row.get("receivers", []):
+        if isinstance(path, str) and Path(path).is_absolute() and Path(path).name == "vscode-endpoint":
+            yield Path(path)
+
+
+def registered_receiver(row, folder):
+    expected = normalize(folder / "vscode-endpoint")
+    return any(normalize(path) == expected for path in receiver_paths(row))
+
+
+def editor_ports(row):
+    seen = set()
+    if not row.get("token"):
+        return
+    for base in receiver_paths(row):
+        for endpoint in sorted(base.parent.glob(base.name + "-*.json")):
+            doc = read_json(endpoint)
+            if not isinstance(doc, dict) or doc.get("token") != row["token"] or doc.get("host") != "127.0.0.1":
+                continue
+            port = doc.get("port")
+            if type(port) is int and 0 < port < 65536 and port not in seen:
+                seen.add(port)
+                yield port
+
+
+def only_open_session(cwd, sessions):
+    """Ask the local bridges for readiness only. Never open or steer a session."""
+    try:
+        registration = registration_for(cwd)
+    except VscodeWaiting:
+        return None
+    found = None
+    deadline = time.monotonic() + 4
+    for port in editor_ports(registration):
+        probe = Vscode({"thread": "", "cwd": str(cwd)})
+        try:
+            if time.monotonic() >= deadline:
+                return None
+            try:
+                probe.sock = socket.create_connection(("127.0.0.1", port), timeout=.5)
+            except ConnectionRefusedError:
+                continue
+            probe.stream = probe.sock.makefile("rwb")
+            if not sessions:
+                # The desktop extension may ship without a separate CLI.
+                result = probe.request("current", timeout=.6)
+                if not isinstance(result, dict) or result.get("ambiguous") or "session" not in result:
+                    return None
+                sid = result["session"]
+                if sid is None:
+                    continue
+                if found is not None or not isinstance(sid, str) or not 0 < len(sid) <= 300:
+                    return None
+                found = sid
+                continue
+            for sid in sorted(sessions):
+                if time.monotonic() >= deadline:
+                    return None
+                probe.binding["thread"] = sid
+                try:
+                    result = probe.request("status", timeout=.6)
+                except VscodeSessionNotReady:
+                    continue
+                if not isinstance(result, dict):
+                    return None
+                if result.get("ready") is True:
+                    if found is not None or not (result.get("prompt") and result.get("steer")):
+                        return None
+                    found = sid
+        except (OSError, ValueError, VscodeSessionError, VscodeWaiting):
+            return None
+        finally:
+            probe.close()
+    return found
+
+
 class Vscode:
     def __init__(self, binding, prompt_timeout=600):
         self.binding = binding
@@ -359,25 +449,23 @@ class Vscode:
     def start(self):
         registration = registration_for(self.binding["cwd"])
         check_installed_bridge(self.binding)
-        base = Path(registration["endpoint"])
         errors = []
         selected = None
         mismatch = None
         try:
-            for endpoint in sorted(base.parent.glob(base.name + "-*.json")):
-                document = read_json(endpoint)
-                if (not registration.get("token") or document.get("token") != registration["token"]
-                        or document.get("host") != "127.0.0.1"):
-                    continue
+            for port in editor_ports(registration):
                 candidate = Vscode(self.binding, self.prompt_timeout)
                 try:
-                    candidate.sock = socket.create_connection(("127.0.0.1", int(document["port"])), timeout=2)
+                    candidate.sock = socket.create_connection(("127.0.0.1", port), timeout=2)
                     candidate.stream = candidate.sock.makefile("rwb")
                     result = candidate.request("bind", timeout=5)
                     if not (result.get("ready") and result.get("prompt") and result.get("steer")):
                         continue
                 except VscodeSessionError as error:
                     mismatch = error
+                    continue
+                except ConnectionRefusedError:
+                    # Closed windows may leave a stale descriptor after a crash.
                     continue
                 except (OSError, ValueError, TypeError, KeyError) as error:
                     # The editor owns this endpoint file. A transient failure
