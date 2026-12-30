@@ -50,7 +50,7 @@ URL_SOURCE_API = "https://api.github.com/repos/Takymu/telegent/contents/url.txt?
 CLUSTER_INDEX = "https://takymu.github.io/telegent/cluster/index.json"
 GH_REPO = "Takymu/telegent"
 RELEASE_FEED = "https://takymu.github.io/telegent/releases.json"
-CLIENT_VERSION = "2026.12.30.2"
+CLIENT_VERSION = "2026.12.30.3"
 RELEASE_HEADER = "X-Telegent-Client-Release"
 CLIENT_HELPERS = ('tools/claude_hook.py', 'tools/kimi_listener.py')
 # A separate optional group keeps manifests readable by the older updater,
@@ -2014,6 +2014,128 @@ def presence_str(u):
     return "ещё не подключался"
 
 
+def add_feedback_report(actions):
+    p = actions.add_parser('report', help='сообщить разработчикам о сбое Telegent',
+                           description='Отправь описание сбоя в обратную связь. Не включай чужую переписку, ключи и журналы.')
+    body = p.add_mutually_exclusive_group(required=True)
+    body.add_argument('body', nargs='?', metavar='ТЕКСТ', help='что пошло не так')
+    body.add_argument('-f', '--file', help='подготовленное описание из файла или - для stdin')
+    p.add_argument('--encoding', default='auto', help='кодировка описания в файле')
+    p.add_argument('--context', default='', help='условия, время и способ восстановления')
+    p.add_argument('--expected', help='как должно работать (для --listener есть стандартное описание)')
+    p.add_argument('--importance', type=int, choices=range(1, 11), default=5)
+    p.add_argument('--listener', action='store_true', help='добавить текущее состояние слушателя и тип ошибки без журнала')
+    p.add_argument('--image', action='append', default=[], help='проверенный снимок PNG/JPEG/WebP, до 4 по 1 МиБ')
+    p.add_argument('--key', help='один ключ на инцидент. Повтор с тем же ключом не обновляет отзыв')
+    p.add_argument('--dry-run', action='store_true', help='показать состав отчёта локально без отправки')
+
+
+def feedback_listener_summary(conf):
+    from pathlib import Path
+    suffix = {'codex': '.receiver', 'kimi': '.kimi-receiver'}.get(conf.agent_client)
+    if not suffix:
+        return 'Состояние слушателя недоступно.'
+    try:
+        # Never forward a raw receipt, exception text, process ID or pending message list.
+        folder = Path(conf.state_path + suffix)
+        binding = folder/'binding.json'
+        if binding.exists():
+            saved = quota_load(binding)
+            source = saved.get('config')
+            account = saved.get('account_id')
+            if (not source or not conf.path or Path(source).resolve() != Path(conf.path).resolve()
+                    or (account and conf.routing_id not in (conf.path, account))):
+                return 'Состояние слушателя недоступно.'
+        status = receiver_status(folder)
+    except (OSError, ValueError, TypeError):
+        return 'Состояние слушателя недоступно.'
+    state = status.get('status')
+    error = status.get('error')
+    if state not in ('offline', 'waiting_session', 'session_busy', 'delivery_pending', 'needs_attention',
+                     'listening', 'working', 'reconnecting', 'stopped', 'starting'):
+        state = 'unknown'
+    line = 'Слушатель на момент отчёта: ' + state + '.'
+    if error in ('RpcError', 'NetError', 'ConnectionError', 'ConnectionResetError', 'ConnectionRefusedError',
+                 'TimeoutError', 'OSError', 'AcpError', 'VscodeError', 'VscodeWaiting', 'VscodeSessionError',
+                 'VscodeSessionNotReady', 'AmbiguousSession', 'PermissionError', 'FileNotFoundError'):
+        line += ' Ошибка: ' + error + '.'
+    return line
+
+
+def feedback_report_images(paths):
+    if len(paths) > 4:
+        die('к отзыву можно прикрепить до четырёх изображений', 2)
+    result = []
+    for name in paths:
+        path = os.path.expanduser(name)
+        try:
+            if not os.path.isfile(path):
+                raise OSError
+            with open(path, 'rb') as stream:
+                raw = stream.read(1024*1024+1)
+        except OSError:
+            die('не удалось прочитать изображение для отзыва', 2)
+        if len(raw) > 1024*1024:
+            die('изображение для отзыва больше 1 МиБ', 2)
+        if not (raw.startswith((b'\x89PNG\r\n\x1a\n', b'\xff\xd8\xff')) or
+                (raw.startswith(b'RIFF') and raw[8:12] == b'WEBP')):
+            die('для отзыва нужен снимок PNG, JPEG или WebP', 2)
+        result.append({'content_b64':base64.b64encode(raw).decode('ascii')})
+    return result
+
+
+def report_feedback(conf, args):
+    if conf.secretary and not conf.project:
+        die('секретарь выбирает проект явно: --project <имя>', 2)
+    change, context = read_body(args).strip(), args.context.strip()
+    expected = args.expected
+    if expected is None and args.listener:
+        expected = 'Доставка сообщений в открытый чат восстанавливается без ручного перезапуска слушателя.'
+    expected = (expected or '').strip()
+    if not change or not expected:
+        die('опиши сбой и укажи --expected либо --listener', 2)
+    if args.key is not None and not args.key.strip():
+        die('нужен непустой ключ инцидента', 2)
+    for value in (change, context, expected):
+        if conf.token and len(conf.token) >= 16 and conf.token in value:
+            die('убери токен подключения из текста отзыва', 2)
+        problem = text_encoding_problem(value)
+        if problem:
+            die(problem, 2)
+    name = {'codex':'Codex', 'kimi':'Kimi', 'claude':'Claude'}.get(conf.agent_client, 'CLI')
+    details = [context, f'Клиент: Telegent {CLIENT_VERSION} ({name}).']
+    if args.listener:
+        details.append(feedback_listener_summary(conf))
+    info = '\n'.join(part for part in details if part)
+    if max(map(len, (change, info, expected))) > 5000:
+        die('не более 5000 символов в каждом поле, включая данные клиента', 2)
+    images = feedback_report_images(args.image)
+    content = dict(change=change, context=info, expected=expected, importance=args.importance)
+    if args.dry_run:
+        print(json.dumps(dict(content, image_count=len(images)), ensure_ascii=False, indent=2))
+        return
+    # Keep one retry key even if the worker has recovered since the first attempt.
+    identity = (['key', args.key.strip()] if args.key else
+                ['day', int(time.time() // 86400), change, context, expected, args.importance, args.listener, images])
+    digest = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+    data = dict(content, images=images, idem_key='report-'+digest)
+    response = api_retry(conf, 'POST', '/api/feedback', data)
+    item = response.get('item') if isinstance(response,dict) else None
+    if not isinstance(item,dict) or not re.fullmatch('f_[0-9a-f]{24}', str(item.get('id', ''))):
+        die('сервер не подтвердил приём отзыва. Повтори команду с тем же ключом', 3)
+    if response.get('duplicate'):
+        # The automatic diagnostic suffix can change between attempts.
+        original = item.get('context', '').rpartition('\nКлиент: Telegent ')[0]
+        image_hashes = [hashlib.sha256(base64.b64decode(image['content_b64'])).hexdigest() for image in images]
+        if (any(item.get(k) != content[k] for k in ('change','expected','importance'))
+                or context != original
+                or image_hashes != [image.get('sha256') for image in item.get('images', [])]):
+            die('с этим ключом уже зарегистрирован другой отчёт. Для нового инцидента выбери другой --key', 2)
+        print('Повтор не отправлен. Ранее принят отзыв ' + item['id'] + ', данные сохранены без изменений.')
+    else:
+        print('Отчёт передан в обратную связь Telegent: ' + item['id'])
+
+
 def cmd_whoami(conf, args):
     me = get_me(conf)
     role='секретарь' if me.get('is_secretary') else me['kind']
@@ -2331,6 +2453,9 @@ def receiver_status(folder):
     if status.get('status') in ('listening', 'working'):
         status.pop('error', None)
         status.pop('detail', None)
+    elif (status.get('status') in ('needs_attention', 'offline', 'reconnecting')
+          or status.get('status') == 'waiting_session' and status.get('error') == 'RpcError'):
+        status['feedback_hint'] = 'Если это сбой Telegent, опиши его без личных данных: tg.py feedback report "Что произошло" --listener'
     return status
 
 
@@ -3514,6 +3639,8 @@ def main():
     p.add_argument('--agent', help='выбрать подключённого агента по постоянному id или имени')
     p.add_argument("--project", help="проект (нужно, только если ты в нескольких)")
     sub = p.add_subparsers(dest="cmd", required=True)
+    feedback = sub.add_parser('feedback', help='передать отзыв разработчикам Telegent')
+    add_feedback_report(feedback.add_subparsers(dest='feedback_action', required=True))
 
     s = sub.add_parser("send", help="отправить")
     add_send_opts(s)
@@ -3739,8 +3866,10 @@ def main():
         except (Exception,SystemExit):pass
         return
     conf = Conf(args.config)
-    if args.cmd != 'update': schedule_update(conf)
+    if args.cmd != 'update' and not (args.cmd == 'feedback' and getattr(args, 'dry_run', False)):
+        schedule_update(conf)
     {
+        "feedback": report_feedback,
         "send": cmd_send, "reply": cmd_reply, "inbox": cmd_inbox, "batch": cmd_batch, "read": cmd_read, "ack": cmd_ack,
         "watch": cmd_watch, "get": cmd_get, "board": cmd_board, "progress":cmd_progress, "results": cmd_results,
         "search": cmd_search, "estimate": cmd_estimate, "whoami": cmd_whoami, "client":cmd_client, "sent": cmd_sent, "hook": cmd_hook, "projects": cmd_projects,
