@@ -201,7 +201,13 @@ def vscode_owner(config, binding):
             endpoint = dict(config, codex_app_server_socket=str(marker.with_suffix('.sock')))
             try:
                 with ExitStack() as candidate:
-                    client = candidate.enter_context(codex_app_server.connect(endpoint))
+                    try:
+                        client = candidate.enter_context(codex_app_server.connect(endpoint))
+                    except codex_app_server.ClosedProxy:
+                        # A .ready marker can outlive the proxy. This endpoint
+                        # never established a connection or received a request.
+                        # Still inspect every live window for duplicate owners.
+                        continue
                     if has_loaded_thread(client, binding['thread']):
                         if selected is not None:
                             raise RpcError('The bound conversation is open in multiple VS Code windows')

@@ -17,6 +17,10 @@ class AppServerError(RuntimeError):
     pass
 
 
+class ClosedProxy(AppServerError):
+    """Local proxy exited before sending any bytes of the handshake."""
+
+
 class Client:
     def __init__(self, stream_in, stream_out):
         self.stream_in, self.stream_out = stream_in, stream_out
@@ -25,7 +29,10 @@ class Client:
         self.write(b'GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n'
                    b'Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: '
                    + key + b'\r\n\r\n')
-        status = stream_out.readline(8192).split()
+        line = stream_out.readline(8192)
+        if not line:
+            raise ClosedProxy('App Server proxy closed before handshake')
+        status = line.split()
         if status[:2] != [b'HTTP/1.1', b'101']:
             raise AppServerError('App Server control socket refused WebSocket')
         headers = {}

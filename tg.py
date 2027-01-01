@@ -50,7 +50,7 @@ URL_SOURCE_API = "https://api.github.com/repos/Takymu/telegent/contents/url.txt?
 CLUSTER_INDEX = "https://takymu.github.io/telegent/cluster/index.json"
 GH_REPO = "Takymu/telegent"
 RELEASE_FEED = "https://takymu.github.io/telegent/releases.json"
-CLIENT_VERSION = "2026.12.30.3"
+CLIENT_VERSION = "2027.01.01.1"
 RELEASE_HEADER = "X-Telegent-Client-Release"
 CLIENT_HELPERS = ('tools/claude_hook.py', 'tools/kimi_listener.py')
 # A separate optional group keeps manifests readable by the older updater,
